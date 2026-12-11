@@ -63,6 +63,10 @@ public final class IndexDigestSettings {
     public static final Setting<Integer> MAX_TOP_BUCKETS_PER_RUN =
             Setting.intSetting("plugins.index_digest.max_top_buckets_per_run", 1, 1, Property.NodeScope, Property.Dynamic);
 
+    /** Maximum queued and running comparison/tree requests per node. */
+    public static final Setting<Integer> MAX_CONCURRENT_DIGEST_REQUESTS =
+            Setting.intSetting("plugins.index_digest.max_concurrent_digest_requests", 4, 1, Property.NodeScope, Property.Dynamic);
+
     /**
      * When true (default), _compare enqueues automatic reseal requests for
      * mismatched windows (a small, non-destructive write to .index_digest that the
@@ -83,6 +87,7 @@ public final class IndexDigestSettings {
             MIN_LEVEL,
             MAX_LEVEL,
             MAX_TOP_BUCKETS_PER_RUN,
+            MAX_CONCURRENT_DIGEST_REQUESTS,
             GUARD_WINDOWS,
             AUTO_RESEAL
     );

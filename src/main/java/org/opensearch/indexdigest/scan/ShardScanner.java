@@ -78,6 +78,7 @@ public final class ShardScanner {
     public static final int FORMAT_VERSION = 4;
 
     private static final int MAX_RESEALS_PER_TICK = 4;
+    private static final long RESEAL_RETRY_DELAY_MILLIS = TimeUnit.MINUTES.toMillis(1);
 
     private final IndicesService indicesService;
     private final IndexDigestIndexDao dao;
@@ -258,9 +259,17 @@ public final class ShardScanner {
         validateBucketLevels();
         validateVersionFieldMapping(shard);
 
+        ProgressDoc progress = dao.getProgress(key);
         // A repair may only clear a request observed before acquiring its source snapshot.
         // Requests created by late-arrival detection below are handled on the next tick.
-        List<ResealRequestDoc> pendingReseals = dao.searchPendingResealRequests(key);
+        List<ResealRequestDoc> pendingReseals = dao.searchPendingResealRequests(
+                key, progress == null ? -1L : progress.lastSealedLeafBucketId, nowMillis);
+        long earliestRepair = pendingReseals.stream().mapToLong(request -> request.windowBucketId).min().orElse(Long.MAX_VALUE);
+        if (progress != null) {
+            // Coverage repair must not depend on retry priority, deferral, or the queue's page limit.
+            earliestRepair = Math.min(earliestRepair,
+                    dao.findEarlierPendingResealWindow(key, progress.storage.firstWindow()));
+        }
 
         /*
          * Refresh policy belongs to the operator, so the scanner never forces a
@@ -306,7 +315,6 @@ public final class ShardScanner {
                 return;
             }
 
-            ProgressDoc progress = dao.getProgress(key);
             String storeUuid = dao.systemIndexUuid();
             if (progress == null || needsReset(progress) || storeUuid.equals(progress.storage.storeUuid()) == false) {
                 if (progress != null) {
@@ -323,7 +331,6 @@ public final class ShardScanner {
 
             // A late arrival can precede the original bootstrap minimum. Rebuild under
             // a new epoch so that the added prefix has explicit, contiguous coverage too.
-            long earliestRepair = pendingReseals.stream().mapToLong(request -> request.windowBucketId).min().orElse(Long.MAX_VALUE);
             if (progress.storage.firstWindow() >= 0 && earliestRepair < progress.storage.firstWindow()) {
                 logger.warn("index-digest rebuilding shard copy {} to include earlier window {}", key, earliestRepair);
                 progress = dao.upsertProgress(ProgressDoc.initialForShardCopy(key, nowMillis, minLevel, maxLevel, FORMAT_VERSION)
@@ -457,9 +464,9 @@ public final class ShardScanner {
 
             List<DeleteEventDoc> pendingEvents = loadPendingEvents(key, progress);
 
-            int resealed = executePendingReseals(searcher, key, progress, pendingReseals, nowMillis);
-            if (resealed > 0) {
-                // Make the new publications and completion markers searchable together.
+            int resealAttempts = executePendingReseals(searcher, key, progress, pendingReseals, nowMillis);
+            if (resealAttempts > 0) {
+                // Publish completion markers and retry schedules before the next queue read.
                 dao.refreshSystemIndex();
             }
 
@@ -715,8 +722,12 @@ public final class ShardScanner {
      * generation, and conditionally mark the request done. Old generations are
      * retained for readers already using them. Real divergence survives a reseal; the
      * done marker's cooldown stops the compare path from re-requesting it.
+     * Failed attempts also consume the tick budget and are rescheduled behind older
+     * eligible requests, without clearing their pending invalidations.
+     *
+     * @return the number of attempts, including failures
      */
-    private int executePendingReseals(
+    int executePendingReseals(
             Engine.Searcher searcher,
             ShardCopyKey key,
             ProgressDoc progress,
@@ -727,9 +738,9 @@ public final class ShardScanner {
             return 0;
         }
 
-        int executed = 0;
+        int attempted = 0;
         for (ResealRequestDoc request : pending) {
-            if (executed >= MAX_RESEALS_PER_TICK) {
+            if (attempted >= MAX_RESEALS_PER_TICK) {
                 break;
             }
             BucketRange leafRange = bucketMath.getBucketBoundaries(request.windowBucketId, maxLevel, minLevel);
@@ -750,10 +761,22 @@ public final class ShardScanner {
                         key,
                         e
                 );
+                deferFailedReseal(request);
             }
-            executed++;
+            attempted++;
         }
-        return executed;
+        return attempted;
+    }
+
+    private void deferFailedReseal(ResealRequestDoc request) {
+        try {
+            dao.deferReseal(request, threadPool.absoluteTimeInMillis() + RESEAL_RETRY_DELAY_MILLIS);
+        } catch (org.opensearch.index.engine.VersionConflictEngineException e) {
+            logger.debug("index-digest repair {} was superseded; keeping the newer invalidation", request.id, e);
+        } catch (Exception e) {
+            // A failed scheduling write must never clear the invalidation or remove the attempt cap.
+            logger.warn("index-digest could not defer failed repair {}; leaving request pending", request.id, e);
+        }
     }
 
     private void executeReseal(

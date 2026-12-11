@@ -6,6 +6,8 @@ package org.opensearch.indexdigest;
 import org.opensearch.client.Request;
 import org.opensearch.client.Response;
 import org.opensearch.client.ResponseException;
+import org.opensearch.indexdigest.model.ResealRequestDoc;
+import org.opensearch.indexdigest.persistence.IndexDigestIds;
 import org.opensearch.test.rest.OpenSearchRestTestCase;
 
 import java.io.IOException;
@@ -525,6 +527,200 @@ public class IndexDigestIT extends OpenSearchRestTestCase {
         request.addParameter("root_bucket", Long.toString(rootBucket));
         request.addParameter("depth", "8");
         return entityAsMap(client().performRequest(request));
+    }
+
+    public void testFailingResealsDoNotStarveLaterWindows() throws IOException {
+        String index = "index-digest-reseal-fairness";
+        configurePlugin(index);
+        createVersionedIndex(index);
+        indexDoc(index, "original", 1000);
+        indexDoc(index, "frontier", 7 * WINDOW + 7);
+        refresh(index);
+        runOnce();
+
+        Map<String, Object> initial = compare(index, index);
+        assertEquals(Boolean.TRUE, initial.get("equal"));
+        String indexUuid = (String) sub(initial, "left").get("index_uuid");
+        String allocationId = primaryAllocationId(index);
+        for (int window = 0; window < 5; window++) {
+            ResealRequestDoc repair = ResealRequestDoc.pending(indexUuid, 0, allocationId, window * WINDOW, 1);
+            putSystemDocument(repair.id, repair.toSource());
+            if (window < 4) {
+                // A malformed retained event fails only this window's repair, not harvesting.
+                putSystemDocument("broken-event-" + window, Map.of(
+                        "type", "delete_event", "index_uuid", indexUuid, "shard_id", 0,
+                        "allocation_id", allocationId, "event_doc_id", "broken",
+                        "event_external_version", window * WINDOW + 10));
+            }
+        }
+        performSystemIndexRequest(new Request("POST", "/.index_digest/_refresh"));
+
+        runOnce(); // All four attempts fail; the fifth must not exceed this tick's budget.
+        String healthyId = ResealRequestDoc.docId(indexUuid, 0, allocationId, 4 * WINDOW);
+        assertEquals("pending", getSystemDocument(healthyId).get("status"));
+        assertEquals("pending_reseal", compare(index, index).get("reason"));
+
+        for (int window = 0; window < 4; window++) {
+            String id = ResealRequestDoc.docId(indexUuid, 0, allocationId, window * WINDOW);
+            Map<String, Object> failed = getSystemDocument(id);
+            assertEquals("pending", failed.get("status"));
+            assertTrue("failed repairs must receive a persisted retry time",
+                    ((Number) failed.get("next_attempt_at_epoch_millis")).longValue() > 2L);
+            // Make retries eligible without sleeping. They must still follow the older healthy request.
+            failed.put("next_attempt_at_epoch_millis", 2L);
+            putSystemDocument(id, failed);
+        }
+        performSystemIndexRequest(new Request("POST", "/.index_digest/_refresh"));
+        runOnce();
+
+        assertEquals("a repeatedly failing prefix must not starve a later window",
+                "done", getSystemDocument(healthyId).get("status"));
+        Map<String, Object> stillPending = compare(index, index);
+        assertEquals(Boolean.FALSE, stillPending.get("comparable"));
+        assertEquals(Boolean.FALSE, stillPending.get("equal"));
+        assertEquals("pending_reseal", stillPending.get("reason"));
+    }
+
+    public void testDeferredResealsStillInvalidateComparisonAndLegacyRequestsRemainEligible() throws IOException {
+        String index = "index-digest-reseal-deferred";
+        configurePlugin(index);
+        createVersionedIndex(index);
+        indexDoc(index, "original", 1000);
+        indexDoc(index, "frontier", FRONTIER_VERSION);
+        refresh(index);
+        runOnce();
+        Map<String, Object> initial = compare(index, index);
+        String indexUuid = (String) sub(initial, "left").get("index_uuid");
+        ResealRequestDoc repair = ResealRequestDoc.pending(indexUuid, 0, primaryAllocationId(index), 0, 1);
+        putSystemDocument(repair.id, repair.retryAt(Long.MAX_VALUE).toSource());
+        performSystemIndexRequest(new Request("POST", "/.index_digest/_refresh"));
+
+        runOnce();
+        assertEquals("pending", getSystemDocument(repair.id).get("status"));
+        assertEquals("pending_reseal", compare(index, index).get("reason"));
+
+        // A new legacy-format invalidation has no retry field and must be eligible immediately.
+        Map<String, Object> legacy = repair.toSource();
+        legacy.remove("next_attempt_at_epoch_millis");
+        putSystemDocument(repair.id, legacy);
+        performSystemIndexRequest(new Request("POST", "/.index_digest/_refresh"));
+        runOnce();
+        assertEquals("done", getSystemDocument(repair.id).get("status"));
+        assertEquals(Boolean.TRUE, compare(index, index).get("equal"));
+    }
+
+    public void testResealPriorityIsAppliedBeforePendingLookupLimit() throws IOException {
+        String index = "index-digest-reseal-large-queue";
+        configurePlugin(index);
+        Request settings = new Request("PUT", "/_cluster/settings");
+        settings.setJsonEntity("{\"persistent\":{\"plugins.index_digest.max_top_buckets_per_run\":128}}");
+        client().performRequest(settings);
+        createVersionedIndex(index);
+        indexDoc(index, "original", 1000);
+        indexDoc(index, "frontier", 103 * WINDOW + 7);
+        refresh(index);
+        runOnce();
+        Map<String, Object> initial = compare(index, index);
+        String indexUuid = (String) sub(initial, "left").get("index_uuid");
+        String allocationId = primaryAllocationId(index);
+        StringBuilder bulk = new StringBuilder();
+        for (int window = 0; window <= 100; window++) {
+            ResealRequestDoc repair = ResealRequestDoc.pending(indexUuid, 0, allocationId, window * WINDOW, 1)
+                    .retryAt(window == 100 ? 1 : 2);
+            bulk.append(json(Map.of("index", Map.of("_index", ".index_digest", "_id", repair.id)))).append('\n');
+            bulk.append(json(repair.toSource())).append('\n');
+        }
+        Request enqueue = new Request("POST", "/_bulk");
+        enqueue.addParameter("refresh", "true");
+        enqueue.setJsonEntity(bulk.toString());
+        assertEquals(Boolean.FALSE, entityAsMap(performSystemIndexRequest(enqueue)).get("errors"));
+
+        runOnce();
+        assertEquals("priority must be applied before the 100-request search limit", "done",
+                getSystemDocument(ResealRequestDoc.docId(indexUuid, 0, allocationId, 100 * WINDOW)).get("status"));
+        for (int window = 0; window < 4; window++) {
+            assertEquals(window < 3 ? "done" : "pending",
+                    getSystemDocument(ResealRequestDoc.docId(indexUuid, 0, allocationId, window * WINDOW)).get("status"));
+        }
+    }
+
+    public void testUnsealedResealsCannotHideSealedRepair() throws IOException {
+        String index = "index-digest-reseal-unsealed-queue";
+        configurePlugin(index);
+        createVersionedIndex(index);
+        indexDoc(index, "original", 1000);
+        indexDoc(index, "frontier", FRONTIER_VERSION);
+        refresh(index);
+        runOnce();
+        Map<String, Object> initial = compare(index, index);
+        assertEquals(Boolean.TRUE, initial.get("equal"));
+        String indexUuid = (String) sub(initial, "left").get("index_uuid");
+        String allocationId = primaryAllocationId(index);
+        // These older requests fill the entire queue page unless it filters out unsealed windows.
+        enqueueUnsealedReseals(indexUuid, allocationId);
+        ResealRequestDoc sealed = ResealRequestDoc.pending(indexUuid, 0, allocationId, WINDOW, 2);
+        putSystemDocument(sealed.id, sealed.toSource());
+        performSystemIndexRequest(new Request("POST", "/.index_digest/_refresh"));
+
+        runOnce();
+        assertEquals("unsealed windows must not hide a ready repair behind the lookup limit", "done",
+                getSystemDocument(sealed.id).get("status"));
+        assertEquals("pending", getSystemDocument(ResealRequestDoc.docId(indexUuid, 0, allocationId, 100 * WINDOW))
+                .get("status"));
+        assertEquals(Boolean.TRUE, compare(index, index).get("equal"));
+    }
+
+    public void testEarlierRepairRebuildIsIndependentOfRetryQueue() throws IOException {
+        String index = "index-digest-reseal-earlier-history";
+        configurePlugin(index);
+        createVersionedIndex(index);
+        indexDoc(index, "original", 10 * WINDOW + 1000);
+        indexDoc(index, "frontier", 13 * WINDOW + 7);
+        refresh(index);
+        runOnce();
+        Map<String, Object> initial = compare(index, index);
+        assertEquals(Boolean.TRUE, initial.get("equal"));
+        String indexUuid = (String) sub(initial, "left").get("index_uuid");
+        String allocationId = primaryAllocationId(index);
+        String progressId = IndexDigestIds.progressId(indexUuid, 0, allocationId);
+        Map<String, Object> before = getSystemDocument(progressId);
+        assertEquals(10 * WINDOW, ((Number) before.get("first_sealed_window")).longValue());
+        enqueueUnsealedReseals(indexUuid, allocationId);
+        // Retained requests may precede a rebuilt tree and have a deferred retry.
+        ResealRequestDoc earlier = ResealRequestDoc.pending(indexUuid, 0, allocationId, 0, 2).retryAt(Long.MAX_VALUE);
+        putSystemDocument(earlier.id, earlier.toSource());
+        performSystemIndexRequest(new Request("POST", "/.index_digest/_refresh"));
+
+        runOnce();
+        Map<String, Object> after = getSystemDocument(progressId);
+        assertEquals("earlier history must not be hidden by retry scheduling or the queue limit", 0L,
+                ((Number) after.get("first_sealed_window")).longValue());
+        assertNotEquals(before.get("tree_generation"), after.get("tree_generation"));
+        assertEquals("pending", getSystemDocument(earlier.id).get("status"));
+        assertEquals("pending_reseal", compare(index, index).get("reason"));
+    }
+
+    private void enqueueUnsealedReseals(String indexUuid, String allocationId) throws IOException {
+        StringBuilder bulk = new StringBuilder();
+        for (int window = 100; window < 200; window++) {
+            ResealRequestDoc repair = ResealRequestDoc.pending(indexUuid, 0, allocationId, window * WINDOW, 1);
+            bulk.append(json(Map.of("index", Map.of("_index", ".index_digest", "_id", repair.id)))).append('\n');
+            bulk.append(json(repair.toSource())).append('\n');
+        }
+        Request enqueue = new Request("POST", "/_bulk");
+        enqueue.addParameter("refresh", "true");
+        enqueue.setJsonEntity(bulk.toString());
+        assertEquals(Boolean.FALSE, entityAsMap(performSystemIndexRequest(enqueue)).get("errors"));
+    }
+
+    private void putSystemDocument(String id, Map<String, Object> source) throws IOException {
+        Request request = new Request("PUT", "/.index_digest/_doc/" + id);
+        request.setJsonEntity(json(source));
+        performSystemIndexRequest(request);
+    }
+
+    private Map<String, Object> getSystemDocument(String id) throws IOException {
+        return sub(entityAsMap(performSystemIndexRequest(new Request("GET", "/.index_digest/_doc/" + id))), "_source");
     }
 
     public void testMissingDigestHistoryNeverComparesEqualInEitherMode() throws IOException {

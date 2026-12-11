@@ -8,6 +8,7 @@ import org.opensearch.indexdigest.bucket.BucketRange;
 import org.opensearch.indexdigest.model.BucketDoc;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -84,30 +85,31 @@ public final class IndexDigestDiffer {
         }
 
         CompareState state = new CompareState(maxMismatches);
-        Map<Long, BucketDoc> leftRoots = byBucketId(leftReader.read(rootLevel, 0L, endRootBucket));
-        Map<Long, BucketDoc> rightRoots = byBucketId(rightReader.read(rootLevel, 0L, endRootBucket));
+        Iterator<BucketDoc> leftRoots = leftReader.scan(rootLevel, 0L, endRootBucket);
+        Iterator<BucketDoc> rightRoots = rightReader.scan(rootLevel, 0L, endRootBucket);
+        BucketDoc leftNext = nextOrNull(leftRoots);
+        BucketDoc rightNext = nextOrNull(rightRoots);
 
-        TreeSet<Long> rootBuckets = new TreeSet<>();
-        rootBuckets.addAll(leftRoots.keySet());
-        rootBuckets.addAll(rightRoots.keySet());
-
-        for (long rootBucket : rootBuckets) {
-            BucketDoc leftRoot = leftRoots.get(rootBucket);
-            BucketDoc rightRoot = rightRoots.get(rootBucket);
-            if (sameBucket(leftRoot, rightRoot)) {
-                continue;
+        // Merge ordered streams: equal histories need only a page per side, regardless of age.
+        while (leftNext != null || rightNext != null) {
+            long rootBucket = leftNext == null ? rightNext.bucketId : rightNext == null ? leftNext.bucketId
+                    : Math.min(leftNext.bucketId, rightNext.bucketId);
+            BucketDoc leftRoot = leftNext != null && leftNext.bucketId == rootBucket ? leftNext : null;
+            BucketDoc rightRoot = rightNext != null && rightNext.bucketId == rootBucket ? rightNext : null;
+            if (sameBucket(leftRoot, rightRoot) == false) {
+                if (state.atLimit()) {
+                    state.truncated = true;
+                    break;
+                }
+                drillDown(rootLevel, rootBucket, leftRoot, rightRoot, leftReader, rightReader, state);
             }
-            if (state.atLimit()) {
-                state.truncated = true;
-                break;
-            }
-
-            drillDown(rootLevel, rootBucket, leftRoot, rightRoot, leftReader, rightReader, state);
+            if (leftRoot != null) leftNext = nextOrNull(leftRoots);
+            if (rightRoot != null) rightNext = nextOrNull(rightRoots);
         }
 
         return new IndexDigestCompareResult(
                 true,
-                state.mismatches.isEmpty(),
+                state.mismatches.isEmpty() && state.truncated == false,
                 state.truncated,
                 null,
                 minLevel,
@@ -146,8 +148,8 @@ public final class IndexDigestDiffer {
 
         int childLevel = level - 1;
         BucketRange childRange = bucketMath.getBucketBoundaries(bucketId, level, childLevel);
-        Map<Long, BucketDoc> leftChildren = byBucketId(leftReader.read(childLevel, childRange.startBucket(), childRange.endBucket()));
-        Map<Long, BucketDoc> rightChildren = byBucketId(rightReader.read(childLevel, childRange.startBucket(), childRange.endBucket()));
+        Map<Long, BucketDoc> leftChildren = byBucketId(leftReader.scan(childLevel, childRange.startBucket(), childRange.endBucket()));
+        Map<Long, BucketDoc> rightChildren = byBucketId(rightReader.scan(childLevel, childRange.startBucket(), childRange.endBucket()));
 
         TreeSet<Long> childBuckets = new TreeSet<>();
         childBuckets.addAll(leftChildren.keySet());
@@ -234,10 +236,17 @@ public final class IndexDigestDiffer {
         return side.minLevel == minLevel && side.maxLevel == maxLevel;
     }
 
-    private static Map<Long, BucketDoc> byBucketId(List<BucketDoc> docs) {
+    private static BucketDoc nextOrNull(Iterator<BucketDoc> docs) {
+        return docs.hasNext() ? docs.next() : null;
+    }
+
+    private static Map<Long, BucketDoc> byBucketId(Iterator<BucketDoc> docs) {
         Map<Long, BucketDoc> out = new TreeMap<>();
-        for (BucketDoc doc : docs) {
-            out.put(doc.bucketId, doc);
+        while (docs.hasNext()) {
+            BucketDoc doc = docs.next();
+            if (out.putIfAbsent(doc.bucketId, doc) != null) {
+                throw new IllegalStateException("Duplicate bucket ID " + doc.bucketId + " at level " + doc.level);
+            }
         }
         return out;
     }
@@ -272,9 +281,25 @@ public final class IndexDigestDiffer {
         return left == null ? right : left;
     }
 
+    /**
+     * One side's validated digest view, independent of its storage or transport.
+     * All scans on a reader must use the same pinned view; incomplete reads must
+     * fail rather than appear empty. The caller owns the reader's resources.
+     * Left and right readers need not share a store, generation, or PIT.
+     */
     @FunctionalInterface
     public interface BucketReader {
         List<BucketDoc> read(int level, long startBucketInclusive, long endBucketInclusive);
+
+        /**
+         * Unique ascending bucket IDs; paged readers override this to keep memory bounded.
+         * Duplicate IDs are rejected, even when their digests match.
+         *
+         * @throws IllegalStateException if the default implementation encounters a duplicate bucket ID
+         */
+        default Iterator<BucketDoc> scan(int level, long startBucketInclusive, long endBucketInclusive) {
+            return byBucketId(read(level, startBucketInclusive, endBucketInclusive).iterator()).values().iterator();
+        }
     }
 
     private static final class CompareState {

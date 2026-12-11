@@ -118,6 +118,32 @@ public class IndexComparatorTests extends OpenSearchTestCase {
         assertEquals(2, result.mismatchCount());
     }
 
+    public void testRejectsShardResultExceedingMismatchBudget() {
+        ClusterState state = state(index("left", 2, 2, 1), index("right", 2, 2, 1), false);
+        List<Integer> visited = new ArrayList<>();
+        IndexComparator comparator = new IndexComparator(() -> state, (request, left, right) -> {
+            visited.add(request.leftShardId);
+            return result(request, true, 3, false);
+        });
+
+        IllegalStateException failure = expectThrows(IllegalStateException.class, () -> comparator.compare(request(2)));
+        assertEquals("Shard comparator returned 3 mismatches for shard 0 with a budget of 2", failure.getMessage());
+        assertEquals(List.of(0), visited);
+    }
+
+    public void testRejectsShardResultExceedingRemainingBudget() {
+        ClusterState state = state(index("left", 3, 3, 1), index("right", 3, 3, 1), false);
+        List<Integer> budgets = new ArrayList<>();
+        IndexComparator comparator = new IndexComparator(() -> state, (request, left, right) -> {
+            budgets.add(request.maxMismatches);
+            return result(request, true, request.leftShardId == 0 ? 1 : 2, false);
+        });
+
+        IllegalStateException failure = expectThrows(IllegalStateException.class, () -> comparator.compare(request(2)));
+        assertEquals("Shard comparator returned 2 mismatches for shard 1 with a budget of 1", failure.getMessage());
+        assertEquals(List.of(2, 1), budgets);
+    }
+
     public void testPropagatesShardTruncation() {
         ClusterState state = state(index("left", 1, 1, 1), index("right", 1, 1, 1), false);
         IndexComparisonResult result = new IndexComparator(() -> state, (request, left, right) ->

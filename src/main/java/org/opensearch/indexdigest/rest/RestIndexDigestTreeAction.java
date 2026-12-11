@@ -93,6 +93,7 @@ public final class RestIndexDigestTreeAction extends BaseRestHandler {
 
             svc.treeViewAsync(
                     treeRequest,
+                    () -> channel.request().getHttpChannel().isOpen() == false,
                     view -> {
                         try (XContentBuilder b = jsonBuilder()) {
                             writeResponse(b, view);

@@ -16,6 +16,12 @@ import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.search.CreatePitAction;
+import org.opensearch.action.search.CreatePitRequest;
+import org.opensearch.action.search.CreatePitResponse;
+import org.opensearch.action.search.DeletePitAction;
+import org.opensearch.action.search.DeletePitRequest;
+import org.opensearch.action.search.DeletePitResponse;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.common.bytes.BytesReference;
@@ -29,6 +35,7 @@ import org.opensearch.indexdigest.model.ShardCopyKey;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.SearchShardTarget;
+import org.opensearch.search.DocValueFormat;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.transport.client.Client;
 
@@ -37,6 +44,7 @@ import java.util.Map;
 import java.io.IOException;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -56,6 +64,13 @@ public class DigestPublicationStoreTests extends OpenSearchTestCase {
         super.setUp();
         client = mock(Client.class);
         store = new DigestPublicationStore(new PluginClient(client));
+        CreatePitResponse pit = mock(CreatePitResponse.class);
+        when(pit.getId()).thenReturn("pit");
+        when(pit.getTotalShards()).thenReturn(1);
+        when(pit.getSuccessfulShards()).thenReturn(1);
+        doReturn(future(pit)).when(client).execute(eq(CreatePitAction.INSTANCE), any(CreatePitRequest.class));
+        doReturn(future(new DeletePitResponse(List.of())))
+                .when(client).execute(eq(DeletePitAction.INSTANCE), any(DeletePitRequest.class));
     }
 
     public void testProgressCreationAndAdvanceUseConditionalWrites() {
@@ -164,20 +179,53 @@ public class DigestPublicationStoreTests extends OpenSearchTestCase {
     }
 
     public void testProgressAndRootsAreReadInOnePrimaryView() throws IOException {
-        doReturn(future(view("store"))).when(client).search(any(SearchRequest.class));
-        PublishedTreeSnapshot snapshot = store.snapshot(KEY, progress());
-        assertEquals("digest", snapshot.read(2, 0, 0).get(0).digest);
+        stubView(WindowPublication.create(progress(), 0, "nodes", List.of(root())), response());
+        try (PublishedTreeSnapshot snapshot = store.snapshot(KEY, progress())) {
+            assertEquals("digest", snapshot.read(2, 0, 0).get(0).digest);
+        }
+        var opens = ArgumentCaptor.forClass(CreatePitRequest.class);
+        verify(client).execute(eq(CreatePitAction.INSTANCE), opens.capture());
+        assertEquals("_primary", opens.getValue().getPreference());
+        assertFalse(opens.getValue().shouldAllowPartialPitCreation());
         var requests = ArgumentCaptor.forClass(SearchRequest.class);
-        verify(client).search(requests.capture());
-        assertEquals("_primary", requests.getValue().preference());
-        assertEquals(Boolean.FALSE, requests.getValue().allowPartialSearchResults());
-        assertArrayEquals(new String[] { STORE.getIndexName() }, requests.getValue().indices());
+        verify(client, times(3)).search(requests.capture());
+        for (SearchRequest request : requests.getAllValues()) {
+            assertEquals("pit", request.source().pointInTimeBuilder().getId());
+            assertEquals(Boolean.FALSE, request.allowPartialSearchResults());
+            assertArrayEquals(new String[] { STORE.getIndexName() }, request.indices());
+        }
+        verify(client).execute(eq(DeletePitAction.INSTANCE), any(DeletePitRequest.class));
+    }
+
+    public void testPairUsesOnePitAndChecksBothSidesBeforeOpening() throws IOException {
+        assertEquals("missing_progress", expectThrows(IncompleteDigestException.class,
+                () -> store.snapshots(KEY, progress(), KEY, null, () -> false)).getMessage());
+        ProgressDoc wrongStore = progress().withStorage(new ProgressDoc.StorageState("other", "epoch", 0, 7, 1));
+        assertEquals("digest_store_changed", expectThrows(IncompleteDigestException.class,
+                () -> store.snapshots(KEY, progress(), KEY, wrongStore, () -> false)).getMessage());
+        verify(client, never()).execute(eq(CreatePitAction.INSTANCE), any(CreatePitRequest.class));
+
+        stubView(WindowPublication.create(progress(), 0, "nodes", List.of(root())), response());
+        try (var pair = store.snapshots(KEY, progress(), KEY, progress(), () -> false)) {
+            assertEquals(pair.left().read(2, 0, 0).get(0).digest, pair.right().read(2, 0, 0).get(0).digest);
+        }
+        verify(client).execute(eq(CreatePitAction.INSTANCE), any(CreatePitRequest.class));
+        verify(client).execute(eq(DeletePitAction.INSTANCE), any(DeletePitRequest.class));
+    }
+
+    public void testRightSideFailureClosesSharedPit() throws IOException {
+        doReturn(future(view("store")), future(response())).when(client).search(any(SearchRequest.class));
+        assertEquals("publication_changed", expectThrows(IncompleteDigestException.class,
+                () -> store.snapshots(KEY, progress(), KEY, progress(), () -> false)).getMessage());
+        verify(client).execute(eq(CreatePitAction.INSTANCE), any(CreatePitRequest.class));
+        verify(client).execute(eq(DeletePitAction.INSTANCE), any(DeletePitRequest.class));
     }
 
     public void testRecreatedStoreRejectsEvenIdenticalProgressAndRoots() throws IOException {
         doReturn(future(view("replacement-store"))).when(client).search(any(SearchRequest.class));
         assertEquals("digest_store_changed", expectThrows(IncompleteDigestException.class,
                 () -> store.snapshot(KEY, progress())).getMessage());
+        verify(client).execute(eq(DeletePitAction.INSTANCE), any(DeletePitRequest.class));
     }
 
     public void testTimeoutPartialAndTruncatedViewsAreRejected() throws IOException {
@@ -192,7 +240,7 @@ public class DigestPublicationStoreTests extends OpenSearchTestCase {
         when(capped.getHits()).thenReturn(cappedHits);
         SearchResponse inexact = view("store");
         SearchHits inexactHits = new SearchHits(inexact.getHits().getHits(),
-                new TotalHits(2, TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO), 0);
+                new TotalHits(1, TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO), 0);
         when(inexact.getHits()).thenReturn(inexactHits);
         for (SearchResponse response : List.of(timedOut, early, partial, capped, inexact)) {
             doReturn(future(response)).when(client).search(any(SearchRequest.class));
@@ -203,20 +251,27 @@ public class DigestPublicationStoreTests extends OpenSearchTestCase {
 
     public void testMissingPublishedDescendantsCannotLookEmpty() throws IOException {
         WindowPublication publication = new WindowPublication(0, "epoch", "nodes", root(), Map.of(0, 1L, 2, 1L));
-        SearchResponse roots = response(hit(progress().id, progress().toSource(), "store"),
-                hit("window", publication.toSource(KEY), "store"));
-        ActionFuture<SearchResponse> result = future(roots);
-        SearchResponse missingNodes = response();
-        when(result.actionGet()).thenReturn(roots, missingNodes);
-        when(client.search(any(SearchRequest.class))).thenReturn(result);
-        PublishedTreeSnapshot snapshot = store.snapshot(KEY, progress());
-        assertEquals("missing_published_nodes", expectThrows(IncompleteDigestException.class,
-                () -> snapshot.read(0, 0, 3)).getMessage());
+        stubView(publication, response());
+        try (PublishedTreeSnapshot snapshot = store.snapshot(KEY, progress())) {
+            assertEquals("missing_published_nodes", expectThrows(IncompleteDigestException.class,
+                    () -> snapshot.read(0, 0, 3)).getMessage());
+        }
+    }
+
+    private void stubView(WindowPublication publication, SearchResponse nodes) throws IOException {
+        SearchResponse progress = view("store");
+        SearchResponse windows = response(hit("window", publication.toSource(KEY), "store"));
+        when(client.search(any(SearchRequest.class))).thenAnswer(invocation -> {
+            String query = ((SearchRequest) invocation.getArgument(0)).source().query().toString();
+            if (query.contains("\"ids\"")) return future(progress);
+            if (query.contains(WindowPublication.TYPE)) return future(windows);
+            if (query.contains("reseal_request")) return future(response());
+            return future(nodes);
+        });
     }
 
     private SearchResponse view(String uuid) throws IOException {
-        WindowPublication publication = WindowPublication.create(progress(), 0, "nodes", List.of(root()));
-        return response(hit(progress().id, progress().toSource(), uuid), hit("window", publication.toSource(KEY), uuid));
+        return response(hit(progress().id, progress().toSource(), uuid));
     }
 
     private SearchHit hit(String id, Map<String, Object> source, String uuid) throws IOException {
@@ -225,6 +280,8 @@ public class DigestPublicationStoreTests extends OpenSearchTestCase {
             hit.sourceRef(BytesReference.bytes(builder.map(source)));
         }
         hit.shard(new SearchShardTarget("node", new ShardId(STORE.getIndexName(), uuid, 0), null, OriginalIndices.NONE));
+        hit.sortValues(new Object[] { source.getOrDefault("bucket_id", Long.MIN_VALUE), 0L },
+                new DocValueFormat[] { DocValueFormat.RAW, DocValueFormat.RAW });
         return hit;
     }
 

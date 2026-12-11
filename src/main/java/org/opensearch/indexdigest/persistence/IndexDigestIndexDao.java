@@ -12,6 +12,7 @@ import org.opensearch.action.admin.indices.mapping.get.GetMappingsRequest;
 import org.opensearch.action.admin.indices.mapping.get.GetMappingsResponse;
 import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
+import org.opensearch.action.admin.indices.refresh.RefreshResponse;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
@@ -33,6 +34,7 @@ import org.opensearch.threadpool.ThreadPool;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 import static org.opensearch.common.xcontent.XContentFactory.jsonBuilder;
 
@@ -109,13 +111,34 @@ public final class IndexDigestIndexDao {
         return publications.snapshot(key, progress);
     }
 
+    public PublishedTreeSnapshot readPublishedTree(ShardCopyKey key, ProgressDoc progress,
+                                               BooleanSupplier cancelled) {
+        return publications.snapshot(key, progress, cancelled);
+    }
+
+    public PublishedTreeSnapshot.Pair readPublishedTrees(ShardCopyKey leftKey, ProgressDoc left,
+                                                         ShardCopyKey rightKey, ProgressDoc right,
+                                                         BooleanSupplier cancelled) {
+        return publications.snapshots(leftKey, left, rightKey, right, cancelled);
+    }
+
     public void refreshSystemIndex() {
         withSystemIndexRetry(() -> {
-            pluginClient.client().admin().indices()
+            RefreshResponse response = pluginClient.client().admin().indices()
                     .refresh(new RefreshRequest(IndexDigestSystemIndex.INDEX_NAME))
                     .actionGet();
+            requireSuccessfulRefresh(response);
             return null;
         });
+    }
+
+    static void requireSuccessfulRefresh(RefreshResponse response) {
+        // Refresh counts replicas too; the store may auto-expand from one copy to two.
+        if (response.getFailedShards() > 0 || response.getSuccessfulShards() == 0) {
+            logger.warn("index-digest store refresh incomplete: successful={} failed={} failures={}",
+                    response.getSuccessfulShards(), response.getFailedShards(), java.util.Arrays.toString(response.getShardFailures()));
+            throw new IncompleteDigestException("incomplete_publication_read");
+        }
     }
 
     private void executeBulk(BulkRequest bulk) {
@@ -244,6 +267,7 @@ public final class IndexDigestIndexDao {
                 .startObject("status").field("type", "keyword").endObject()
                 .startObject("requested_at_epoch_millis").field("type", "long").endObject()
                 .startObject("resealed_at_epoch_millis").field("type", "long").endObject()
+                .startObject("next_attempt_at_epoch_millis").field("type", "long").endObject()
 
                 .startObject("level").field("type", "integer").endObject()
                 .startObject("bucket_id").field("type", "long").endObject()
@@ -366,6 +390,7 @@ public final class IndexDigestIndexDao {
         requireFieldType(properties, "status", "keyword");
         requireFieldType(properties, "requested_at_epoch_millis", "long");
         requireFieldType(properties, "resealed_at_epoch_millis", "long");
+        requireFieldType(properties, "next_attempt_at_epoch_millis", "long");
         requireFieldType(properties, "last_seen_epoch_millis", "date");
         requireFieldType(properties, "leaf", "boolean");
     }
@@ -525,9 +550,18 @@ public final class IndexDigestIndexDao {
 
     /** Do not clear a newer invalidation, or recreate a missing store to mark a repair complete. */
     public void completeReseal(ResealRequestDoc request, long nowMillis) {
+        updateResealRequest(request, request.done(nowMillis));
+    }
+
+    /** A failed repair stays pending; an intervening invalidation must not inherit its retry delay. */
+    public void deferReseal(ResealRequestDoc request, long nextAttemptMillis) {
+        updateResealRequest(request, request.retryAt(nextAttemptMillis));
+    }
+
+    private void updateResealRequest(ResealRequestDoc request, ResealRequestDoc updated) {
         if (request.seqNo < 0) throw new IllegalArgumentException("A repair requires a persisted version token");
         pluginClient.runAs(() -> pluginClient.client().index(new IndexRequest(IndexDigestSystemIndex.INDEX_NAME)
-                .id(request.id).source(request.done(nowMillis).toSource())
+                .id(request.id).source(updated.toSource())
                 .setIfSeqNo(request.seqNo).setIfPrimaryTerm(request.primaryTerm)).actionGet());
     }
 
@@ -550,20 +584,30 @@ public final class IndexDigestIndexDao {
         refreshSystemIndex();
     }
 
-    public List<ResealRequestDoc> searchPendingResealRequests(ShardCopyKey key) {
+    /**
+     * Oldest eligible attempts first, including legacy requests without retry metadata.
+     * Progress advances only over complete top windows, so the sealed leaf watermark
+     * also bounds their start IDs. Apply that bound before the queue's size limit.
+     */
+    public List<ResealRequestDoc> searchPendingResealRequests(ShardCopyKey key, long sealedWatermark, long nowMillis) {
+        if (sealedWatermark < 0L) return List.of();
         return withSystemIndexRetry(() -> {
             org.opensearch.index.query.BoolQueryBuilder q =
-                    org.opensearch.index.query.QueryBuilders.boolQuery()
-                            .filter(org.opensearch.index.query.QueryBuilders.termQuery("type", ResealRequestDoc.TYPE))
-                            .filter(org.opensearch.index.query.QueryBuilders.termQuery("index_uuid", key.indexUUID))
-                            .filter(org.opensearch.index.query.QueryBuilders.termQuery("shard_id", key.shardId))
-                            .filter(org.opensearch.index.query.QueryBuilders.termQuery("allocation_id", key.allocationId))
-                            .filter(org.opensearch.index.query.QueryBuilders.termQuery("status", ResealRequestDoc.STATUS_PENDING));
+                    pendingResealQuery(key)
+                            .filter(org.opensearch.index.query.QueryBuilders.rangeQuery("bucket_id").lte(sealedWatermark))
+                            .filter(org.opensearch.index.query.QueryBuilders.boolQuery()
+                                    .should(org.opensearch.index.query.QueryBuilders.rangeQuery("next_attempt_at_epoch_millis")
+                                            .lte(nowMillis))
+                                    .should(org.opensearch.index.query.QueryBuilders.boolQuery().mustNot(
+                                            org.opensearch.index.query.QueryBuilders.existsQuery("next_attempt_at_epoch_millis")))
+                                    .minimumShouldMatch(1));
 
             org.opensearch.search.builder.SearchSourceBuilder source =
                     new org.opensearch.search.builder.SearchSourceBuilder()
                             .size(100).seqNoAndPrimaryTerm(true)
                             .query(q)
+                            .sort(new org.opensearch.search.sort.FieldSortBuilder("next_attempt_at_epoch_millis")
+                                    .unmappedType("long").missing("_first"))
                             .sort("bucket_id");
 
             org.opensearch.action.search.SearchRequest req =
@@ -583,9 +627,40 @@ public final class IndexDigestIndexDao {
         });
     }
 
+    /** Earliest pending window before coverage, regardless of retry scheduling; MAX_VALUE if none. */
+    public long findEarlierPendingResealWindow(ShardCopyKey key, long firstWindow) {
+        if (firstWindow <= 0L) return Long.MAX_VALUE;
+        return withSystemIndexRetry(() -> {
+            var source = new org.opensearch.search.builder.SearchSourceBuilder()
+                    .size(1).trackTotalHits(false)
+                    .query(pendingResealQuery(key)
+                            .filter(org.opensearch.index.query.QueryBuilders.rangeQuery("bucket_id").lt(firstWindow)))
+                    .sort("bucket_id");
+            var request = new org.opensearch.action.search.SearchRequest(IndexDigestSystemIndex.INDEX_NAME)
+                    .preference("_primary").allowPartialSearchResults(false).source(source);
+            var response = pluginClient.client().search(request).actionGet();
+            if (response.isTimedOut() || Boolean.TRUE.equals(response.isTerminatedEarly())
+                    || response.getFailedShards() != 0 || response.getTotalShards() != 1 || response.getSuccessfulShards() != 1) {
+                throw new IncompleteDigestException("incomplete_reseal_read");
+            }
+            var hits = response.getHits().getHits();
+            return hits.length == 0 ? Long.MAX_VALUE
+                    : ResealRequestDoc.fromSource(hits[0].getId(), hits[0].getSourceAsMap()).windowBucketId;
+        });
+    }
+
+    private static org.opensearch.index.query.BoolQueryBuilder pendingResealQuery(ShardCopyKey key) {
+        return org.opensearch.index.query.QueryBuilders.boolQuery()
+                .filter(org.opensearch.index.query.QueryBuilders.termQuery("type", ResealRequestDoc.TYPE))
+                .filter(org.opensearch.index.query.QueryBuilders.termQuery("index_uuid", key.indexUUID))
+                .filter(org.opensearch.index.query.QueryBuilders.termQuery("shard_id", key.shardId))
+                .filter(org.opensearch.index.query.QueryBuilders.termQuery("allocation_id", key.allocationId))
+                .filter(org.opensearch.index.query.QueryBuilders.termQuery("status", ResealRequestDoc.STATUS_PENDING));
+    }
+
     public List<BucketDoc> searchBucketDocsForSubtree(
             String indexUuid, int shardId, String allocationId, int minLevel, int rootLevel,
-            long startLeafBucket, long endLeafBucket
+            long startLeafBucket, long endLeafBucket, BooleanSupplier cancelled
     ) {
         if (endLeafBucket < startLeafBucket) return List.of();
         ShardCopyKey key = new ShardCopyKey(indexUuid, shardId, allocationId);
@@ -595,12 +670,13 @@ public final class IndexDigestIndexDao {
             return List.of();
         }
         refreshSystemIndex();
-        PublishedTreeSnapshot snapshot = readPublishedTree(key, progress);
         List<BucketDoc> result = new java.util.ArrayList<>();
-        for (int level = minLevel; level <= rootLevel; level++) {
-            result.addAll(snapshot.read(level, startLeafBucket, endLeafBucket));
-            if (result.size() > MAX_TREE_BUCKET_DOCS) {
-                throw new IncompleteDigestException("tree_read_limit");
+        try (PublishedTreeSnapshot snapshot = readPublishedTree(key, progress, cancelled)) {
+            for (int level = minLevel; level <= rootLevel; level++) {
+                result.addAll(snapshot.read(level, startLeafBucket, endLeafBucket));
+                if (result.size() > MAX_TREE_BUCKET_DOCS) {
+                    throw new IncompleteDigestException("tree_read_limit");
+                }
             }
         }
         return result;

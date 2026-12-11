@@ -98,6 +98,7 @@ public final class RestIndexDigestCompareAction extends BaseRestHandler {
 
             svc.compareAsync(
                     compareRequest,
+                    () -> channel.request().getHttpChannel().isOpen() == false,
                     result -> {
                         try (XContentBuilder b = jsonBuilder()) {
                             writeResponse(b, result, compareRequest.includeDigest);
@@ -138,6 +139,7 @@ public final class RestIndexDigestCompareAction extends BaseRestHandler {
             }
             svc.compareIndicesAsync(
                     request,
+                    () -> channel.request().getHttpChannel().isOpen() == false,
                     result -> {
                         try (XContentBuilder b = jsonBuilder()) {
                             writeIndexResponse(b, result, request.includeDigest());

@@ -7,6 +7,7 @@ import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.admin.indices.exists.indices.IndicesExistsResponse;
 import org.opensearch.action.admin.indices.mapping.get.GetMappingsResponse;
+import org.opensearch.action.admin.indices.refresh.RefreshResponse;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.get.GetResponse;
@@ -39,9 +40,31 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class IndexDigestIndexDaoTests extends OpenSearchTestCase {
+    public void testRefreshValidationIncludesReplicasAndRejectsZeroSuccessOrFailures() {
+        IndexDigestIndexDao.requireSuccessfulRefresh(refreshResponse(1, 1, 0));
+        IndexDigestIndexDao.requireSuccessfulRefresh(refreshResponse(2, 2, 0));
+        expectThrows(IncompleteDigestException.class, () -> IndexDigestIndexDao.requireSuccessfulRefresh(refreshResponse(2, 0, 0)));
+        expectThrows(IncompleteDigestException.class, () -> IndexDigestIndexDao.requireSuccessfulRefresh(refreshResponse(2, 1, 1)));
+    }
+
+    private static RefreshResponse refreshResponse(int total, int successful, int failed) {
+        RefreshResponse response = mock(RefreshResponse.class);
+        when(response.getTotalShards()).thenReturn(total);
+        when(response.getSuccessfulShards()).thenReturn(successful);
+        when(response.getFailedShards()).thenReturn(failed);
+        return response;
+    }
 
     public void testCanonicalMappingPassesVerification() throws Exception {
         IndexDigestIndexDao.verifyMappingProperties(canonicalMappingSource());
+    }
+
+    public void testRetryScheduleRequiresCanonicalLongMapping() throws Exception {
+        Map<String, Object> mapping = canonicalMappingSource();
+        properties(mapping).remove("next_attempt_at_epoch_millis");
+        IllegalStateException e = expectThrows(IllegalStateException.class,
+                () -> IndexDigestIndexDao.verifyMappingProperties(mapping));
+        assertTrue(e.getMessage(), e.getMessage().contains("next_attempt_at_epoch_millis"));
     }
 
     public void testMissingFieldIsDrift() throws Exception {
@@ -140,6 +163,35 @@ public class IndexDigestIndexDaoTests extends OpenSearchTestCase {
         assertEquals(5L, requests.getValue().ifSeqNo());
         assertEquals(2L, requests.getValue().ifPrimaryTerm());
         verify(client, never()).admin();
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRepairDeferralCannotDelayANewerInvalidation() {
+        Client client = mock(Client.class);
+        ActionFuture<IndexResponse> result = mock(ActionFuture.class);
+        when(client.index(any(IndexRequest.class))).thenReturn(result);
+        var conflict = new org.opensearch.index.engine.VersionConflictEngineException(
+                new org.opensearch.core.index.shard.ShardId(IndexDigestSystemIndex.INDEX_NAME, "store", 0),
+                "repair", "newer invalidation exists");
+        when(result.actionGet()).thenThrow(conflict);
+        IndexDigestIndexDao dao = new IndexDigestIndexDao(new PluginClient(client), mock(ThreadPool.class));
+        ResealRequestDoc repair = ResealRequestDoc.pending("source", 0, "allocation", 0, 10).withVersion(5, 2);
+
+        assertSame(conflict, expectThrows(org.opensearch.index.engine.VersionConflictEngineException.class,
+                () -> dao.deferReseal(repair, 60_010)));
+        var requests = org.mockito.ArgumentCaptor.forClass(IndexRequest.class);
+        verify(client).index(requests.capture());
+        IndexRequest update = requests.getValue();
+        assertEquals(repair.id, update.id());
+        assertEquals(5L, update.ifSeqNo());
+        assertEquals(2L, update.ifPrimaryTerm());
+        ResealRequestDoc deferred = ResealRequestDoc.fromSource(repair.id, update.sourceAsMap());
+        assertEquals(ResealRequestDoc.STATUS_PENDING, deferred.status);
+        assertEquals(10L, deferred.requestedAtEpochMillis);
+        assertEquals(-1L, deferred.resealedAtEpochMillis);
+        assertEquals(60_010L, deferred.nextAttemptAtEpochMillis);
+        verify(client, never()).admin();
+        verify(client, times(1)).index(any(IndexRequest.class));
     }
 
     @SuppressWarnings("unchecked")

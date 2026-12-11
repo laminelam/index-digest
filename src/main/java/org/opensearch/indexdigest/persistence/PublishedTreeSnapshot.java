@@ -3,29 +3,28 @@
  */
 package org.opensearch.indexdigest.persistence;
 
+import org.opensearch.common.lease.Releasables;
 import org.opensearch.indexdigest.bucket.BucketMath;
 import org.opensearch.indexdigest.model.BucketDoc;
 import org.opensearch.indexdigest.model.ProgressDoc;
 import org.opensearch.indexdigest.tree.IndexDigestDiffer;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
+import java.util.NoSuchElementException;
 
-/** Progress and window publications from one search view; descendants are immutable generations. */
-public final class PublishedTreeSnapshot implements IndexDigestDiffer.BucketReader {
+/** A closeable, paged publication view. No retained-history-sized collections are kept in memory. */
+public final class PublishedTreeSnapshot implements IndexDigestDiffer.BucketReader, AutoCloseable {
+    private static final int MAX_INSPECTION_NODES = 10_000;
     private final ProgressDoc progress;
-    private final Map<Long, WindowPublication> windows = new TreeMap<>();
-    private final List<Long> pendingRepairs;
-    private final NodeReader nodes;
+    private final ReadView view;
     private final BucketMath math = BucketMath.INSTANCE;
 
-    PublishedTreeSnapshot(ProgressDoc progress, List<WindowPublication> publications,
-                          List<Long> pendingRepairs, NodeReader nodes) {
+    PublishedTreeSnapshot(ProgressDoc progress, ReadView view) {
         this.progress = progress;
-        this.pendingRepairs = List.copyOf(pendingRepairs);
-        this.nodes = nodes;
+        this.view = view;
         if (progress.storage.generation() == null || progress.storage.firstWindow() < 0
                 || progress.lastSealedLeafBucketId < 0) {
             throw new IncompleteDigestException("missing_publication");
@@ -36,53 +35,118 @@ public final class PublishedTreeSnapshot implements IndexDigestDiffer.BucketRead
                 != progress.lastSealedLeafBucketId) {
             throw new IncompleteDigestException("partial_window_publication");
         }
-        for (WindowPublication publication : publications) {
-            if (publication.window() >= first && publication.window() <= end) {
-                if (progress.storage.generation().equals(publication.treeGeneration()) == false
-                        || windows.put(publication.window(), publication) != null) {
-                    throw new IncompleteDigestException("invalid_window_publication");
-                }
-            }
-        }
-        long expected = (end - first) / math.bucketSize(progress.maxLevel) + 1;
-        if (first > end || first != math.bucketId(first, progress.maxLevel) || windows.size() != expected) {
+        if (first > end || first != math.bucketId(first, progress.maxLevel)) {
             throw new IncompleteDigestException("missing_window_publication");
-        }
-        long next = first;
-        for (long window : windows.keySet()) {
-            if (window != next) {
-                throw new IncompleteDigestException("missing_window_publication");
-            }
-            if (window != end) {
-                next = math.nextBucket(window, progress.maxLevel);
-            }
         }
     }
 
     @Override
-    public List<BucketDoc> read(int level, long start, long end) {
+    public Iterator<BucketDoc> scan(int level, long start, long end) {
+        if (end < start) return Collections.emptyIterator();
         long firstWindow = math.bucketId(start, progress.maxLevel);
-        long lastWindow = math.bucketId(end, progress.maxLevel);
-        if (pendingRepairs.stream().anyMatch(window -> window >= firstWindow && window <= lastWindow)) {
-            throw new IncompleteDigestException("pending_reseal");
+        long lastWindow = Math.min(math.bucketId(end, progress.maxLevel),
+                math.bucketId(progress.lastSealedLeafBucketId, progress.maxLevel));
+        if (firstWindow > lastWindow) return Collections.emptyIterator();
+        if (view.hasPendingRepair(firstWindow, lastWindow)) throw new IncompleteDigestException("pending_reseal");
+        Iterator<WindowPublication> windows = validatedWindows(Math.max(firstWindow, progress.storage.firstWindow()), lastWindow);
+        return new Iterator<>() {
+            private Iterator<BucketDoc> nodes = Collections.emptyIterator();
+            private BucketDoc next;
+
+            @Override
+            public boolean hasNext() {
+                while (next == null) {
+                    while (nodes.hasNext()) {
+                        BucketDoc node = nodes.next();
+                        if (node.bucketId >= start && node.bucketId <= end) {
+                            next = node;
+                            return true;
+                        }
+                    }
+                    if (windows.hasNext() == false) return false;
+                    WindowPublication window = windows.next();
+                    nodes = level == progress.maxLevel
+                            ? (window.root() == null ? Collections.emptyIterator() : List.of(window.root()).iterator())
+                            : view.nodes(window, level);
+                }
+                return true;
+            }
+
+            @Override
+            public BucketDoc next() {
+                if (hasNext() == false) throw new NoSuchElementException();
+                BucketDoc result = next;
+                next = null;
+                return result;
+            }
+        };
+    }
+
+    private Iterator<WindowPublication> validatedWindows(long first, long last) {
+        if (first > last) return Collections.emptyIterator();
+        Iterator<WindowPublication> windows = view.windows(first, last);
+        return new Iterator<>() {
+            private long expected = first;
+            private boolean complete;
+
+            @Override
+            public boolean hasNext() {
+                boolean more = windows.hasNext();
+                if (more == false && complete == false) {
+                    throw new IncompleteDigestException("missing_window_publication");
+                }
+                return more;
+            }
+
+            @Override
+            public WindowPublication next() {
+                if (hasNext() == false) throw new NoSuchElementException();
+                WindowPublication window = windows.next();
+                if (complete || window.window() != expected
+                        || progress.storage.generation().equals(window.treeGeneration()) == false) {
+                    throw new IncompleteDigestException("missing_window_publication");
+                }
+                complete = expected == last;
+                if (complete == false) expected = math.nextBucket(expected, progress.maxLevel);
+                return window;
+            }
+        };
+    }
+
+    /**
+     * Owns both views, which may use shared or independent read sessions.
+     * Shared sessions must make close idempotent. Both cleanups are attempted
+     * even when one fails, preserving subsequent failures as suppressed exceptions.
+     */
+    public record Pair(PublishedTreeSnapshot left, PublishedTreeSnapshot right) implements AutoCloseable {
+        @Override
+        public void close() {
+            Releasables.close(left::close, right::close);
         }
-        List<WindowPublication> selected = windows.values().stream()
-                .filter(window -> window.window() >= firstWindow && window.window() <= lastWindow).toList();
+    }
+
+    /** Bounded materialization for inspection; comparison uses {@link #scan} instead. */
+    @Override
+    public List<BucketDoc> read(int level, long start, long end) {
         List<BucketDoc> result = new ArrayList<>();
-        if (level == progress.maxLevel) {
-            for (WindowPublication window : selected) {
-                if (window.root() != null) result.add(window.root());
-            }
-        } else {
-            for (BucketDoc node : nodes.read(selected, level)) {
-                if (node.bucketId >= start && node.bucketId <= end) result.add(node);
-            }
+        Iterator<BucketDoc> nodes = scan(level, start, end);
+        while (nodes.hasNext()) {
+            if (result.size() == MAX_INSPECTION_NODES) throw new IncompleteDigestException("tree_read_limit");
+            result.add(nodes.next());
         }
         return result;
     }
 
-    @FunctionalInterface
-    interface NodeReader {
-        List<BucketDoc> read(List<WindowPublication> windows, int level);
+    @Override
+    public void close() {
+        view.close();
+    }
+
+    interface ReadView extends AutoCloseable {
+        Iterator<WindowPublication> windows(long start, long end);
+        boolean hasPendingRepair(long start, long end);
+        Iterator<BucketDoc> nodes(WindowPublication window, int level);
+        @Override
+        void close();
     }
 }

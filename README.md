@@ -116,17 +116,83 @@ conditionally publishes its root and per-level node counts. Only after that
 publication succeeds does it conditionally advance progress. Empty top windows
 have an explicit publication; their leaf trees remain sparse.
 
-Each side's progress, window publications, and pending repairs are read in one
-primary search view. Reads validate contiguous coverage and the system index
-UUID. Drill-down uses the selected immutable node generations and verifies
+Within one cluster, both sides share one primary-shard point-in-time (PIT) view of their progress,
+window publications, pending repairs, and descendants. Reads validate contiguous
+coverage and the system index UUID. Drill-down uses the selected immutable node generations and verifies
 their counts. Missing history, incomplete searches, a replaced store, or pending
 repairs in the compared range return `comparable: false, equal: false`, not an
 empty-tree match. A failed repair stays pending, and completing an older request
 cannot clear a newer request for the same window.
 
+Reseals are limited to four attempts per shard copy per tick, including failures.
+A failed request stays pending and gets a persisted retry time one minute later.
+Eligible requests are ordered by retry time, then window ID, so failed early
+windows do not repeatedly block older waiting repairs. Retry deferrals are
+conditional on the request's version and cannot delay a newer invalidation.
+Unsealed windows are excluded before the queue's lookup limit; they cannot hide
+ready repairs. Requests preceding the tree's coverage are checked independently
+of the retry queue, so deferral cannot hide history that needs rebuilding.
+The delay survives scanner restarts; a pending retry still prevents comparisons
+from reporting equality in its range. Existing requests without retry metadata
+remain eligible, and the additive mapping update does not rebuild digest trees.
+
+Comparisons page with `search_after` in batches of 512 records and merge ordered
+root streams instead of collecting the full history. More than 10,000 publications
+or descendants are supported, including histories dominated by empty windows.
+Exact totals are collected on the first page of each query only. Page lengths,
+ordering, shard success, store UUID, generation, and descendant
+counts are checked; missing/partial pages and expired PITs fail closed with
+`incomplete_publication_read`. A failed read never opens a replacement PIT
+mid-comparison. Missing indices report `digest_store_changed`; authentication,
+authorization, cancellation, and programming errors propagate as errors, not
+successful HTTP responses containing an incomplete verdict.
+
+PITs are closed on success, failure, and cancellation. HTTP disconnection and
+thread interruption are checked while consuming records and before fetching a
+page; an already running search completes or fails before cleanup. Each PIT has
+a two-minute keep-alive, renewed by searches. If explicit cleanup fails, a warning
+is logged and the PIT expires. `plugins.index_digest.max_concurrent_digest_requests` limits
+queued or running `_compare` and `_tree` requests per node (default `4`, minimum `1`);
+excess requests return HTTP 429. The setting is dynamic: lowering it lets admitted
+requests finish and rejects new requests until usage falls below the new limit.
+Whole-index comparisons process shard pairs sequentially, with one shared PIT per
+pair. This is a per-node
+limit, not a cluster-wide reservation. Cluster PIT limits still apply, and long pauses
+may require retrying the entire comparison. There is no persisted-format change.
+
+Per-shard-pair read memory is bounded by page size, tree depth, and the mismatch
+budget, rather than historical window count. This is a record-count bound, not a byte limit;
+OpenSearch search/circuit-breaker limits still apply. PITs retain Lucene segments
+for the lifetime of the comparison. Contiguous publication validation is performed
+in the publication iterator, within the requested range; `_tree` does not validate
+unrelated history. Total comparison latency still grows with retained
+history. See [pagination benchmarks](docs/pagination-benchmark.md) for reproduction
+steps and measurement scope.
+
 Progress format **4** enables this publication protocol; the leaf hash encoding
 remains V3. Existing progress rebuilds under a new generation on the next scan.
 During rebuilding, comparisons cover only the common newly sealed range.
+
+### Cross-cluster extension boundary
+
+Cross-cluster comparison is not implemented yet. The comparison algorithm accepts
+two independent `IndexDigestDiffer.BucketReader` views; it does not depend on a
+shared PIT or matching store UUIDs. PIT sharing belongs to the local publication
+store and remains an optimization for same-cluster comparisons.
+
+A future cross-cluster coordinator can supply one reader per cluster, each with
+its own pinned session. Each side must validate its own store UUID, generations,
+publication completeness, and pending repairs throughout pagination. UUIDs and
+generation tokens are local identities, not values to match between clusters.
+Both readers must be closed on success, failure, or cancellation, including when
+opening the second side fails.
+
+The coordinator must check compatible digest formats, bucket configuration, and
+shard/routing layout, then compare only the common sealed external-version range.
+Separate snapshots do not establish a globally synchronized instant or prove that
+all writes have arrived. Remote discovery, authenticated transport, cluster-qualified
+copy identities, per-side admission limits, and routing reseal requests back to
+their owning clusters remain part of that future feature, not this pagination change.
 
 ### Whole-index comparison
 
@@ -185,6 +251,7 @@ replica comparison restrictions. Partial selector sets are rejected.
 | `min_level` / `max_level` | `10` / `20` | fixed node settings; changes trigger rebuild |
 | `guard_windows` | `1` | extra windows held back before sealing (reorder tolerance) |
 | `max_top_buckets_per_run` | `1` | windows sealed per tick per copy |
+| `max_concurrent_digest_requests` | `4` | dynamic, min `1`; queued/running `_compare` and `_tree` requests per node |
 | `auto_reseal` | `true` | dynamic; `false` makes `_compare` strictly read-only |
 
 ## Known limitations
@@ -206,9 +273,16 @@ replica comparison restrictions. Partial selector sets are rejected.
 - Replaced and abandoned node generations are retained so in-flight reads and
   delayed writes cannot interfere. Reseals and rebuilds therefore consume extra
   disk space; automatic generation cleanup is not implemented yet.
-- A publication or descendant read is capped at 10,000 hits. Exceeding the cap
-  returns a non-comparable result rather than silently dropping history.
-  Streaming/PIT reads and same-UUID snapshot-restore detection remain follow-ups.
+- Comparison reads are paged; the `_tree` inspection response remains capped at
+  10,000 bucket documents and reports `tree_read_limit` on overflow. Same-UUID
+  snapshot-restore detection remains a follow-up.
+- Refresh responses are checked before opening a PIT. A stronger freshness barrier
+  for scanner invalidations across primary promotion/relocation remains a follow-up
+  requiring an operation-level design and multi-node tests; PIT consistency alone
+  does not establish that freshness guarantee. This limitation predates pagination.
+- Descendant queries currently read a whole level within each selected window.
+  Batching windows, restricting drill-down to bucket ranges, and explicit client
+  timeouts for blocking storage calls remain follow-ups.
 
 ## Build & test
 
@@ -218,6 +292,20 @@ replica comparison restrictions. Partial selector sets are rejected.
 ./gradlew yamlRestTest   # REST-spec tests
 ./gradlew run            # local cluster with the plugin, for manual testing
 ```
+
+With a matching OpenSearch Security plugin ZIP, run the protected-store test:
+
+```sh
+./gradlew securityIntegTest -Dsecurity.plugin=/absolute/path/opensearch-security.zip
+```
+
+This opt-in task uses temporary transport certificates and the artifact's public
+demo `admin` account on a local test cluster. It verifies that direct searches
+cannot see protected store documents while plugin-subject comparison and inspection work, and that no PITs
+remain afterward. It is not a deployment configuration.
+
+The plugin's additional-permissions resource grants only PIT deletion on
+`.index_digest`; it does not grant access to other indices or all PITs.
 
 The integration suite doubles as a demo script: deterministic digests across
 segment layouts, divergence localization, missed-delete detection via

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# PIT deletion resolves its indices from the PIT ID, not an IndicesRequest.
+cluster_permissions: []
+index_permissions:
+  - index_patterns:
+      - ".index_digest"
+    allowed_actions:
+      - "indices:data/read/point_in_time/delete"

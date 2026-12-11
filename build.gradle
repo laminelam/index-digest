@@ -111,9 +111,49 @@ task integTest(type: RestIntegTestTask) {
 tasks.named("check").configure { dependsOn(integTest) }
 
 integTest {
+    exclude '**/DigestSecurityIT.class'
     // The --debug-jvm command-line option makes the cluster debuggable; this makes the tests debuggable
     if (System.getProperty("test.debug") != null) {
         jvmArgs '-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=*:5005'
+    }
+}
+
+// Opt-in against a matching Security plugin artifact; no credentials or private keys are checked in.
+if (System.getProperty('security.plugin') != null) {
+    def tlsDir = layout.buildDirectory.dir('security-test-tls').get().asFile
+    def certificates = tasks.register('securityTestCertificates', Exec) {
+        outputs.files(new File(tlsDir, 'node.pem'), new File(tlsDir, 'node-key.pem'))
+        outputs.upToDateWhen { false }
+        doFirst { tlsDir.mkdirs() }
+        commandLine 'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '2',
+                '-subj', '/CN=index-digest-test', '-keyout', new File(tlsDir, 'node-key.pem'),
+                '-out', new File(tlsDir, 'node.pem')
+    }
+    task securityIntegTest(type: RestIntegTestTask) {
+        description = 'Run digest reads with Security and system-index protection enabled'
+        dependsOn certificates
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        filter { includeTestsMatching 'org.opensearch.indexdigest.DigestSecurityIT' }
+    }
+    testClusters.securityIntegTest {
+        testDistribution = 'INTEG_TEST'
+        // The build-tools HTTP readiness probe uses these legacy credential keys.
+        getFirstNode().getCredentials().get(0).putAll(['useradd': 'admin', '-p': 'admin'])
+        plugin(layout.file(providers.provider { file(System.getProperty('security.plugin')) }))
+        plugin(project.tasks.bundlePlugin.archiveFile)
+        extraConfigFile 'node.pem', new File(tlsDir, 'node.pem')
+        extraConfigFile 'node-key.pem', new File(tlsDir, 'node-key.pem')
+        setting 'plugins.index_digest.enabled', 'false'
+        setting 'logger.org.opensearch.indexdigest', 'DEBUG'
+        setting 'plugins.security.ssl.transport.pemcert_filepath', 'node.pem'
+        setting 'plugins.security.ssl.transport.pemkey_filepath', 'node-key.pem'
+        setting 'plugins.security.ssl.transport.pemtrustedcas_filepath', 'node.pem'
+        setting 'plugins.security.ssl.transport.enforce_hostname_verification', 'false'
+        setting 'plugins.security.nodes_dn', '["CN=index-digest-test"]'
+        setting 'plugins.security.ssl.http.enabled', 'false'
+        setting 'plugins.security.allow_default_init_securityindex', 'true'
+        setting 'plugins.security.system_indices.enabled', 'true'
     }
 }
 

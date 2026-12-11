@@ -27,6 +27,7 @@ public final class ResealRequestDoc {
     public final String status;
     public final long requestedAtEpochMillis;
     public final long resealedAtEpochMillis;
+    public final long nextAttemptAtEpochMillis;
     public final long seqNo;
     public final long primaryTerm;
 
@@ -41,12 +42,12 @@ public final class ResealRequestDoc {
             long resealedAtEpochMillis
     ) {
         this(id, indexUuid, shardId, allocationId, windowBucketId, status, requestedAtEpochMillis,
-                resealedAtEpochMillis, -2L, 0L);
+                resealedAtEpochMillis, requestedAtEpochMillis, -2L, 0L);
     }
 
     private ResealRequestDoc(String id, String indexUuid, int shardId, String allocationId, long windowBucketId,
                             String status, long requestedAtEpochMillis, long resealedAtEpochMillis,
-                            long seqNo, long primaryTerm) {
+                            long nextAttemptAtEpochMillis, long seqNo, long primaryTerm) {
         this.seqNo = seqNo;
         this.primaryTerm = primaryTerm;
         this.id = id;
@@ -57,11 +58,18 @@ public final class ResealRequestDoc {
         this.status = status;
         this.requestedAtEpochMillis = requestedAtEpochMillis;
         this.resealedAtEpochMillis = resealedAtEpochMillis;
+        this.nextAttemptAtEpochMillis = nextAttemptAtEpochMillis;
     }
 
     public ResealRequestDoc withVersion(long sequenceNumber, long term) {
         return new ResealRequestDoc(id, indexUuid, shardId, allocationId, windowBucketId, status,
-                requestedAtEpochMillis, resealedAtEpochMillis, sequenceNumber, term);
+                requestedAtEpochMillis, resealedAtEpochMillis, nextAttemptAtEpochMillis, sequenceNumber, term);
+    }
+
+    /** Reschedule without clearing the invalidation or changing its original request time. */
+    public ResealRequestDoc retryAt(long nextAttemptMillis) {
+        return new ResealRequestDoc(id, indexUuid, shardId, allocationId, windowBucketId, STATUS_PENDING,
+                requestedAtEpochMillis, resealedAtEpochMillis, nextAttemptMillis, seqNo, primaryTerm);
     }
 
     public static String docId(String indexUuid, int shardId, String allocationId, long windowBucketId) {
@@ -96,7 +104,10 @@ public final class ResealRequestDoc {
                 windowBucketId,
                 STATUS_DONE,
                 requestedAtEpochMillis,
-                nowMillis
+                nowMillis,
+                nextAttemptAtEpochMillis,
+                seqNo,
+                primaryTerm
         );
     }
 
@@ -110,6 +121,7 @@ public final class ResealRequestDoc {
         m.put("status", status);
         m.put("requested_at_epoch_millis", requestedAtEpochMillis);
         m.put("resealed_at_epoch_millis", resealedAtEpochMillis);
+        m.put("next_attempt_at_epoch_millis", nextAttemptAtEpochMillis);
         return m;
     }
 
@@ -122,7 +134,11 @@ public final class ResealRequestDoc {
                 ((Number) source.get("bucket_id")).longValue(),
                 asString(source.get("status")),
                 ((Number) source.getOrDefault("requested_at_epoch_millis", -1L)).longValue(),
-                ((Number) source.getOrDefault("resealed_at_epoch_millis", -1L)).longValue()
+                ((Number) source.getOrDefault("resealed_at_epoch_millis", -1L)).longValue(),
+                ((Number) source.getOrDefault("next_attempt_at_epoch_millis",
+                        source.getOrDefault("requested_at_epoch_millis", -1L))).longValue(),
+                -2L,
+                0L
         );
     }
 

@@ -42,7 +42,7 @@ public final class IndexComparator {
             String reason = null;
             if (leftAllocation == null || rightAllocation == null) {
                 reason = "primary_unavailable";
-            } else if (remaining == 0) {
+            } else if (remaining <= 0) {
                 reason = "mismatch_limit_reached";
             } else {
                 IndexDigestCompareRequest shardRequest = new IndexDigestCompareRequest(
@@ -51,7 +51,12 @@ public final class IndexComparator {
                         request.rootLevel(), remaining, request.includeDigest()
                 );
                 comparison = shardComparator.compare(shardRequest, left.getIndexUUID(), right.getIndexUUID());
-                remaining -= comparison.mismatches.size();
+                int mismatchCount = comparison.mismatches.size();
+                if (mismatchCount > remaining) {
+                    throw new IllegalStateException("Shard comparator returned " + mismatchCount
+                            + " mismatches for shard " + shardId + " with a budget of " + remaining);
+                }
+                remaining -= mismatchCount;
             }
             shards.add(new IndexComparisonResult.ShardResult(shardId, leftAllocation, rightAllocation, comparison, reason));
         }
@@ -114,6 +119,7 @@ public final class IndexComparator {
 
     @FunctionalInterface
     public interface ShardComparator {
+        /** Return no more than {@code request.maxMismatches} mismatches. */
         IndexDigestCompareResult compare(IndexDigestCompareRequest request, String leftIndexUuid, String rightIndexUuid);
     }
 }

@@ -14,6 +14,96 @@ import java.util.List;
 
 public class IndexDigestDifferTests extends OpenSearchTestCase {
 
+    public void testDefaultScanSortsUniqueBuckets() {
+        BucketDoc first = bucket("uuid", "alloc", 10, 0L, true, "first", 1, 0);
+        BucketDoc second = bucket("uuid", "alloc", 10, 1024L, true, "second", 1, 0);
+        IndexDigestDiffer.BucketReader reader = (level, start, end) -> List.of(second, first);
+        var nodes = reader.scan(10, 0L, 1024L);
+        assertSame(first, nodes.next());
+        assertSame(second, nodes.next());
+        assertFalse(nodes.hasNext());
+    }
+
+    public void testDefaultScanRejectsIdenticalAndConflictingDuplicateBuckets() {
+        BucketDoc first = bucket("uuid", "alloc", 10, 0L, true, "same", 1, 0);
+        for (String digest : List.of("same", "different")) {
+            BucketDoc duplicate = bucket("uuid", "alloc", 10, 0L, true, digest, 1, 0);
+            IndexDigestDiffer.BucketReader reader = (level, start, end) -> List.of(first, duplicate);
+            IllegalStateException failure = expectThrows(IllegalStateException.class, () -> {
+                var nodes = reader.scan(10, 0L, 0L);
+                while (nodes.hasNext()) nodes.next();
+            });
+            assertEquals("Duplicate bucket ID 0 at level 10", failure.getMessage());
+        }
+    }
+
+    public void testDuplicateRootsAreRejectedOnEitherOrBothSides() {
+        BucketDoc root = bucket("uuid", "alloc", 12, 0L, false, "same", 1, 0);
+        IndexDigestDiffer.BucketReader unique = new InMemoryReader(root);
+        IndexDigestDiffer.BucketReader duplicate = new InMemoryReader(root, root);
+        assertDuplicateRootsRejected(duplicate, unique);
+        assertDuplicateRootsRejected(unique, duplicate);
+        assertDuplicateRootsRejected(duplicate, duplicate);
+    }
+
+    private void assertDuplicateRootsRejected(IndexDigestDiffer.BucketReader left, IndexDigestDiffer.BucketReader right) {
+        var side = side("index", "uuid", "alloc", 7168L);
+        IllegalStateException failure = expectThrows(IllegalStateException.class,
+                () -> new IndexDigestDiffer(BucketMath.INSTANCE, 10, 12).compare(side, side, 12, 100, left, right));
+        assertEquals("Duplicate bucket ID 0 at level 12", failure.getMessage());
+    }
+
+    public void testDuplicateChildrenAreRejectedDuringDrillDown() {
+        BucketDoc child = bucket("uuid", "alloc", 11, 0L, false, "same-child", 1, 0);
+        InMemoryReader left = new InMemoryReader(
+                bucket("uuid", "alloc", 12, 0L, false, "left-root", 1, 1), child, child);
+        InMemoryReader right = new InMemoryReader(
+                bucket("uuid", "alloc", 12, 0L, false, "right-root", 1, 1), child);
+        var side = side("index", "uuid", "alloc", 7168L);
+        IllegalStateException failure = expectThrows(IllegalStateException.class,
+                () -> new IndexDigestDiffer(BucketMath.INSTANCE, 10, 12).compare(side, side, 12, 100, left, right));
+        assertEquals("Duplicate bucket ID 0 at level 11", failure.getMessage());
+    }
+
+    public void testLargeRootRangeIsMergedWithoutMaterializingEitherSide() {
+        int count = 20_004;
+        int[] consumed = new int[2];
+        IndexDigestDiffer.BucketReader[] readers = new IndexDigestDiffer.BucketReader[2];
+        for (int side = 0; side < 2; side++) {
+            final int selected = side;
+            readers[side] = new IndexDigestDiffer.BucketReader() {
+                @Override
+                public List<BucketDoc> read(int level, long start, long end) {
+                    throw new AssertionError("Streaming comparison must not materialize roots");
+                }
+
+                @Override
+                public java.util.Iterator<BucketDoc> scan(int level, long start, long end) {
+                    return java.util.stream.IntStream.range(0, count).mapToObj(i -> {
+                        consumed[selected]++;
+                        assertTrue("One side was accumulated ahead of the other", Math.abs(consumed[0] - consumed[1]) <= 1);
+                        return bucket("uuid", "alloc", 10, i * 1024L, true, "same", 1, 0);
+                    }).iterator();
+                }
+            };
+        }
+        var side = side("index", "uuid", "alloc", (count - 1) * 1024L);
+        var result = new IndexDigestDiffer(BucketMath.INSTANCE, 10, 12)
+                .compare(side, side, 10, 100, readers[0], readers[1]);
+        assertTrue(result.equal);
+        assertArrayEquals(new int[] { count, count }, consumed);
+    }
+
+    public void testZeroMismatchBudgetCannotReturnFalseEquality() {
+        var side = side("index", "uuid", "alloc", 7168L);
+        var result = new IndexDigestDiffer(BucketMath.INSTANCE, 10, 12).compare(side, side, 10, 0,
+                new InMemoryReader(bucket("uuid", "alloc", 10, 0, true, "a", 1, 0)),
+                new InMemoryReader(bucket("uuid", "alloc", 10, 0, true, "b", 1, 0)));
+        assertFalse(result.equal);
+        assertTrue(result.truncated);
+        assertTrue(result.mismatches.isEmpty());
+    }
+
     public void testEqualRootBucketsDoNotDrillDown() {
         IndexDigestDiffer differ = new IndexDigestDiffer(BucketMath.INSTANCE, 10, 12);
         InMemoryReader leftReader = new InMemoryReader(

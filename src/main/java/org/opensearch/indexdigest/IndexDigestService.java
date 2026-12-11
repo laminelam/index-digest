@@ -11,6 +11,7 @@ import org.opensearch.common.inject.Inject;
 import org.opensearch.common.inject.Singleton;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.env.Environment;
 import org.opensearch.indexdigest.bucket.BucketMath;
 import org.opensearch.indexdigest.bucket.BucketRange;
@@ -36,6 +37,7 @@ import org.opensearch.indices.IndicesService;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 @Singleton
@@ -51,6 +53,7 @@ public class IndexDigestService extends AbstractLifecycleComponent {
     private final ThreadPool threadPool;
     private final BucketMath bucketMath;
     private final TreeBuilder treeBuilder;
+    private final DigestReadExecutor readExecutor;
 
     private final int minLevel;
     private final int maxLevel;
@@ -68,6 +71,11 @@ public class IndexDigestService extends AbstractLifecycleComponent {
         this.threadPool = threadPool;
 
         Settings settings = environment.settings();
+
+        this.readExecutor = new DigestReadExecutor(threadPool.executor(ThreadPool.Names.GENERIC),
+                IndexDigestSettings.MAX_CONCURRENT_DIGEST_REQUESTS.get(settings));
+        clusterService.getClusterSettings().addSettingsUpdateConsumer(
+                IndexDigestSettings.MAX_CONCURRENT_DIGEST_REQUESTS, readExecutor::setMaxConcurrentDigestRequests);
 
         this.minLevel = IndexDigestSettings.MIN_LEVEL.get(settings);
         this.maxLevel = IndexDigestSettings.MAX_LEVEL.get(settings);
@@ -167,101 +175,76 @@ public class IndexDigestService extends AbstractLifecycleComponent {
 
     public void treeViewAsync(
             TreeRequest request,
+            BooleanSupplier cancelled,
             Consumer<TreeView> onSuccess,
             Consumer<Exception> onFailure
     ) {
-        threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
-            final TreeView view;
-            try {
-                validateTreeRequest(request);
-                String indexUuid = resolveIndexUuid(request.index);
-                ShardCopyKey key = new ShardCopyKey(indexUuid, request.shardId, request.allocationId);
-                ProgressDoc progress = dao.getProgress(key);
-                requireCompatibleProgressLevels(key, progress);
-                dao.refreshSystemIndex();
+        readExecutor.execute(() -> {
+            if (cancelled.getAsBoolean()) throw new TaskCancelledException("Digest inspection cancelled");
+            validateTreeRequest(request);
+            String indexUuid = resolveIndexUuid(request.index);
+            ShardCopyKey key = new ShardCopyKey(indexUuid, request.shardId, request.allocationId);
+            ProgressDoc progress = dao.getProgress(key);
+            requireCompatibleProgressLevels(key, progress);
 
-                BucketRange leafRange = bucketMath.getBucketBoundaries(
-                        request.rootBucket,
-                        request.rootLevel,
-                        minLevel
-                );
-                int fetchMinLevel = Math.max(minLevel, request.rootLevel - request.depth);
-                boolean truncatedByFetch = fetchMinLevel > minLevel;
+            BucketRange leafRange = bucketMath.getBucketBoundaries(
+                    request.rootBucket,
+                    request.rootLevel,
+                    minLevel
+            );
+            int fetchMinLevel = Math.max(minLevel, request.rootLevel - request.depth);
+            boolean truncatedByFetch = fetchMinLevel > minLevel;
 
-                List<BucketDoc> docs = dao.searchBucketDocsForSubtree(
-                        indexUuid,
-                        request.shardId,
-                        request.allocationId,
-                        fetchMinLevel,
-                        request.rootLevel,
-                        leafRange.startBucket(),
-                        leafRange.endBucket()
-                );
+            List<BucketDoc> docs = dao.searchBucketDocsForSubtree(
+                    indexUuid,
+                    request.shardId,
+                    request.allocationId,
+                    fetchMinLevel,
+                    request.rootLevel,
+                    leafRange.startBucket(),
+                    leafRange.endBucket(),
+                    cancelled
+            );
 
-                view = treeBuilder.build(request, indexUuid, docs, truncatedByFetch);
-            } catch (Exception e) {
-                onFailure.accept(e);
-                return;
-            }
-            // Outside the try: a failure while sending the success response must
-            // not trigger a second response on the same channel via onFailure.
-            onSuccess.accept(view);
-        });
+            return treeBuilder.build(request, indexUuid, docs, truncatedByFetch);
+        }, onSuccess, onFailure);
     }
 
     public void compareAsync(
             IndexDigestCompareRequest request,
+            BooleanSupplier cancelled,
             Consumer<IndexDigestCompareResult> onSuccess,
             Consumer<Exception> onFailure
     ) {
-        threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
-            final IndexDigestCompareResult result;
-            try {
-                result = compareShardCopies(request, resolveIndexUuid(request.leftIndex), resolveIndexUuid(request.rightIndex));
-            } catch (Exception e) {
-                onFailure.accept(e);
-                return;
-            }
-            onSuccess.accept(result);
-        });
+        readExecutor.execute(() -> compareShardCopies(request, resolveIndexUuid(request.leftIndex),
+                resolveIndexUuid(request.rightIndex), cancelled), onSuccess, onFailure);
     }
 
     /** Discovers and compares primary pairs without changing the explicit-copy API. */
     public void compareIndicesAsync(
             IndexComparisonRequest request,
+            BooleanSupplier cancelled,
             Consumer<IndexComparisonResult> onSuccess,
             Consumer<Exception> onFailure
     ) {
-        threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
-            final IndexComparisonResult result;
-            try {
-                result = new IndexComparator(clusterService::state, this::compareShardCopies).compare(request);
-            } catch (Exception e) {
-                onFailure.accept(e);
-                return;
-            }
-            onSuccess.accept(result);
-        });
+        readExecutor.execute(() -> new IndexComparator(clusterService::state,
+                        (shardRequest, leftUuid, rightUuid) -> compareShardCopies(shardRequest, leftUuid, rightUuid, cancelled))
+                        .compare(request), onSuccess, onFailure);
     }
 
     private IndexDigestCompareResult compareShardCopies(
             IndexDigestCompareRequest request,
             String leftIndexUuid,
-            String rightIndexUuid
+            String rightIndexUuid,
+            BooleanSupplier cancelled
     ) {
+        if (cancelled.getAsBoolean()) throw new TaskCancelledException("Digest comparison cancelled");
         IndexDigestCompareResult result;
         ShardCopyKey leftKey = new ShardCopyKey(leftIndexUuid, request.leftShardId, request.leftAllocationId);
         ShardCopyKey rightKey = new ShardCopyKey(rightIndexUuid, request.rightShardId, request.rightAllocationId);
 
         ProgressDoc leftProgress = dao.getProgress(leftKey);
         ProgressDoc rightProgress = dao.getProgress(rightKey);
-
-        /*
-         * Realtime GETs provide advisory levels/coverage. Refresh makes acknowledged
-         * publications searchable, but is not the correctness boundary: each reader
-         * validates progress and window publications together in one primary view.
-         */
-        dao.refreshSystemIndex();
 
         IndexDigestCompareResult.Side left = side(
                 request.leftIndex,
@@ -306,16 +289,17 @@ public class IndexDigestService extends AbstractLifecycleComponent {
 
             IndexDigestDiffer differ = new IndexDigestDiffer(bucketMath, levels.minLevel, levels.maxLevel);
             try {
-                var leftSnapshot = dao.readPublishedTree(leftKey, leftProgress);
-                var rightSnapshot = dao.readPublishedTree(rightKey, rightProgress);
-                result = differ.compare(
-                    left,
-                    right,
-                    rootLevel,
-                    request.maxMismatches,
-                    leftSnapshot,
-                    rightSnapshot
-                );
+                dao.refreshSystemIndex();
+                try (var snapshots = dao.readPublishedTrees(leftKey, leftProgress, rightKey, rightProgress, cancelled)) {
+                    result = differ.compare(
+                        left,
+                        right,
+                        rootLevel,
+                        request.maxMismatches,
+                        snapshots.left(),
+                        snapshots.right()
+                    );
+                }
             } catch (org.opensearch.indexdigest.persistence.IncompleteDigestException e) {
                 result = IndexDigestCompareResult.notComparable(e.getMessage(), levels.minLevel, rootLevel,
                         request.maxMismatches, Math.min(left.lastSealedLeafBucketId, right.lastSealedLeafBucketId), left, right);

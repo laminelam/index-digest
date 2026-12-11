@@ -6,6 +6,8 @@ package org.opensearch.indexdigest.rest;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.indexdigest.IndexDigestService;
+import org.opensearch.indexdigest.tree.IndexComparisonRequest;
+import org.opensearch.indexdigest.tree.IndexComparisonResult;
 import org.opensearch.indexdigest.tree.IndexDigestCompareRequest;
 import org.opensearch.indexdigest.tree.IndexDigestCompareResult;
 import org.opensearch.rest.BaseRestHandler;
@@ -42,11 +44,7 @@ public final class RestIndexDigestCompareAction extends BaseRestHandler {
     @Override
     protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
         String leftIndex = requireNonEmptyParam(request, "left_index");
-        requireNonEmptyParam(request, "left_shard_id");
-        String leftAllocationId = requireNonEmptyParam(request, "left_allocation_id");
         String rightIndex = requireNonEmptyParam(request, "right_index");
-        requireNonEmptyParam(request, "right_shard_id");
-        String rightAllocationId = requireNonEmptyParam(request, "right_allocation_id");
 
         int maxMismatches = request.paramAsInt("max_mismatches", DEFAULT_MAX_MISMATCHES);
         if (maxMismatches < 1) {
@@ -59,6 +57,14 @@ public final class RestIndexDigestCompareAction extends BaseRestHandler {
         int rootLevel = request.hasParam("root_level")
                 ? request.paramAsInt("root_level", IndexDigestCompareRequest.DEFAULT_ROOT_LEVEL)
                 : IndexDigestCompareRequest.DEFAULT_ROOT_LEVEL;
+        boolean includeDigest = request.paramAsBoolean("include_digest", true);
+        if (usesExplicitCopies(request) == false) {
+            return compareIndices(new IndexComparisonRequest(leftIndex, rightIndex, rootLevel, maxMismatches, includeDigest));
+        }
+        requireNonEmptyParam(request, "left_shard_id");
+        String leftAllocationId = requireNonEmptyParam(request, "left_allocation_id");
+        requireNonEmptyParam(request, "right_shard_id");
+        String rightAllocationId = requireNonEmptyParam(request, "right_allocation_id");
         int leftShardId = request.paramAsInt("left_shard_id", -1);
         int rightShardId = request.paramAsInt("right_shard_id", -1);
         if (leftShardId < 0) {
@@ -77,7 +83,7 @@ public final class RestIndexDigestCompareAction extends BaseRestHandler {
                 rightAllocationId,
                 rootLevel,
                 maxMismatches,
-                request.paramAsBoolean("include_digest", true)
+                includeDigest
         );
 
         return channel -> {
@@ -109,6 +115,87 @@ public final class RestIndexDigestCompareAction extends BaseRestHandler {
                     }
             );
         };
+    }
+
+    /** Any explicit selector opts into copy mode; partial selectors are rejected. */
+    static boolean usesExplicitCopies(RestRequest request) {
+        List<String> selectors = List.of("left_shard_id", "left_allocation_id", "right_shard_id", "right_allocation_id");
+        long supplied = selectors.stream().filter(request::hasParam).count();
+        if (supplied != 0 && supplied != selectors.size()) {
+            throw new IllegalArgumentException(
+                    "Supply all four shard/allocation selectors for explicit-copy comparison, or omit all four to compare indices"
+            );
+        }
+        return supplied != 0;
+    }
+
+    private RestChannelConsumer compareIndices(IndexComparisonRequest request) {
+        return channel -> {
+            IndexDigestService svc = serviceSupplier.get();
+            if (svc == null) {
+                channel.sendResponse(new BytesRestResponse(RestStatus.SERVICE_UNAVAILABLE, "index-digest service not initialized"));
+                return;
+            }
+            svc.compareIndicesAsync(
+                    request,
+                    result -> {
+                        try (XContentBuilder b = jsonBuilder()) {
+                            writeIndexResponse(b, result, request.includeDigest());
+                            channel.sendResponse(new BytesRestResponse(RestStatus.OK, b));
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    },
+                    e -> {
+                        try {
+                            channel.sendResponse(new BytesRestResponse(channel, e));
+                        } catch (Exception sendError) {
+                            throw new RuntimeException(sendError);
+                        }
+                    }
+            );
+        };
+    }
+
+    static void writeIndexResponse(XContentBuilder b, IndexComparisonResult result, boolean includeDigest) throws IOException {
+        b.startObject();
+        b.field("mode", "index");
+        b.field("copy_selection", "primary");
+        b.field("comparison_scope", "common_sealed_windows_per_shard");
+        b.field("comparable", result.comparable());
+        b.field("equal", result.equal());
+        b.field("truncated", result.truncated());
+        b.startObject("left");
+        b.field("index", result.leftIndex());
+        b.field("index_uuid", result.leftIndexUuid());
+        b.endObject();
+        b.startObject("right");
+        b.field("index", result.rightIndex());
+        b.field("index_uuid", result.rightIndexUuid());
+        b.endObject();
+        b.field("max_mismatches", result.maxMismatches());
+        b.field("mismatch_count", result.mismatchCount());
+        b.field("shard_count", result.shards().size());
+        b.field("divergent_shards", result.divergentShards());
+        b.field("unavailable_shards", result.unavailableShards());
+        b.startArray("shards");
+        for (IndexComparisonResult.ShardResult shard : result.shards()) {
+            b.startObject();
+            b.field("shard_id", shard.shardId());
+            b.field("left_allocation_id", shard.leftAllocationId());
+            b.field("right_allocation_id", shard.rightAllocationId());
+            b.field("comparable", shard.comparable());
+            if (shard.reason() != null) {
+                b.field("reason", shard.reason());
+            }
+            if (shard.comparison() != null) {
+                b.field("comparison");
+                writeResponse(b, shard.comparison(), includeDigest);
+            }
+            b.endObject();
+        }
+        b.endArray();
+        b.endObject();
     }
 
     private static String requireNonEmptyParam(RestRequest request, String name) {

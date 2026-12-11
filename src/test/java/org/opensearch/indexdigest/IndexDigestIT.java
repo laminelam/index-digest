@@ -5,6 +5,7 @@ package org.opensearch.indexdigest;
 
 import org.opensearch.client.Request;
 import org.opensearch.client.Response;
+import org.opensearch.client.ResponseException;
 import org.opensearch.test.rest.OpenSearchRestTestCase;
 
 import java.io.IOException;
@@ -26,6 +27,146 @@ public class IndexDigestIT extends OpenSearchRestTestCase {
     private static final long WINDOW = 1L << 20;
     private static final long LEAF = 1L << 10;
     private static final long FRONTIER_VERSION = 3 * WINDOW + 7;
+    private static final String SYSTEM_INDEX_ACCESS_WARNING = "this request accesses system indices: [.index_digest], "
+            + "but in a future major version, direct access to system indices will be prevented by default";
+
+    public void testWholeIndexComparisonDiscoversAllPrimaryShards() throws IOException {
+        String left = "index-digest-whole-equal-a";
+        String right = "index-digest-whole-equal-b";
+        configurePlugin(left, right);
+        createVersionedIndex(left, 2, null);
+        createVersionedIndex(right, 2, null);
+        for (int shard = 0; shard < 2; shard++) {
+            String routing = routingForShard(left, shard);
+            for (String index : List.of(left, right)) {
+                indexRoutedDoc(index, "shared-" + shard, 1000, routing);
+                indexRoutedDoc(index, "frontier-" + shard, FRONTIER_VERSION, routing);
+            }
+        }
+        refresh(left);
+        refresh(right);
+        runOnce();
+
+        Map<String, Object> result = compareIndices(left, right, 100, true);
+        assertEquals("index", result.get("mode"));
+        assertEquals("primary", result.get("copy_selection"));
+        assertEquals(Boolean.TRUE, result.get("comparable"));
+        assertEquals(Boolean.TRUE, result.get("equal"));
+        assertEquals(2, ((Number) result.get("shard_count")).intValue());
+        assertEquals(0, ((Number) result.get("divergent_shards")).intValue());
+        assertEquals(0, ((Number) result.get("unavailable_shards")).intValue());
+        assertEquals(2, list(result, "shards").size());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testWholeIndexComparisonLocalizesDivergenceAndBoundsTotalMismatches() throws IOException {
+        String left = "index-digest-whole-div-a";
+        String right = "index-digest-whole-div-b";
+        configurePlugin(left, right);
+        Request disableHealing = new Request("PUT", "/_cluster/settings");
+        disableHealing.setJsonEntity("{\"persistent\":{\"plugins.index_digest.auto_reseal\":false}}");
+        client().performRequest(disableHealing);
+        createVersionedIndex(left, 2, null);
+        createVersionedIndex(right, 2, null);
+        for (int shard = 0; shard < 2; shard++) {
+            String routing = routingForShard(left, shard);
+            for (String index : List.of(left, right)) {
+                indexRoutedDoc(index, "shared-" + shard, 1000, routing);
+                indexRoutedDoc(index, "frontier-" + shard, FRONTIER_VERSION, routing);
+            }
+            indexRoutedDoc(left, "extra-" + shard, 5000, routing);
+        }
+        refresh(left);
+        refresh(right);
+        runOnce();
+
+        Map<String, Object> result = compareIndices(left, right, 100, false);
+        assertEquals(Boolean.TRUE, result.get("comparable"));
+        assertEquals(Boolean.FALSE, result.get("equal"));
+        assertEquals(2, ((Number) result.get("divergent_shards")).intValue());
+        assertEquals(2, ((Number) result.get("mismatch_count")).intValue());
+        for (int shard = 0; shard < 2; shard++) {
+            Map<String, Object> shardResult = (Map<String, Object>) list(result, "shards").get(shard);
+            assertEquals(shard, ((Number) shardResult.get("shard_id")).intValue());
+            Map<String, Object> comparison = sub(shardResult, "comparison");
+            Map<String, Object> mismatch = (Map<String, Object>) list(comparison, "mismatches").get(0);
+            assertEquals(Boolean.TRUE, mismatch.get("leaf"));
+            assertEquals(4096L, ((Number) mismatch.get("bucket_id")).longValue());
+            assertEquals("missing_right", mismatch.get("reason"));
+            assertFalse(sub(mismatch, "left").containsKey("digest"));
+        }
+        Map<String, Object> limited = compareIndices(left, right, 1, true);
+        assertEquals(Boolean.TRUE, limited.get("truncated"));
+        assertEquals(Boolean.FALSE, limited.get("comparable"));
+        assertEquals(Boolean.FALSE, limited.get("equal"));
+        assertEquals(1, ((Number) limited.get("mismatch_count")).intValue());
+        Map<String, Object> skipped = (Map<String, Object>) list(limited, "shards").get(1);
+        assertEquals("mismatch_limit_reached", skipped.get("reason"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testWholeIndexComparisonReportsMissingProgress() throws IOException {
+        String left = "index-digest-whole-missing-a";
+        String right = "index-digest-whole-missing-b";
+        configurePlugin(left, right);
+        createVersionedIndex(left, 2, null);
+        createVersionedIndex(right, 2, null);
+        Map<String, Object> result = compareIndices(left, right, 100, true);
+        assertEquals(Boolean.FALSE, result.get("comparable"));
+        assertEquals(Boolean.FALSE, result.get("equal"));
+        assertEquals(2, ((Number) result.get("unavailable_shards")).intValue());
+        for (Object shard : list(result, "shards")) {
+            assertEquals("missing_progress", sub((Map<String, Object>) shard, "comparison").get("reason"));
+        }
+    }
+
+    public void testWholeIndexComparisonRejectsIncompatibleLayouts() throws IOException {
+        String left = "index-digest-whole-layout-a";
+        String right = "index-digest-whole-layout-b";
+        String other = "index-digest-whole-layout-c";
+        configurePlugin(left, right, other);
+        createVersionedIndex(left, 2, "\"number_of_routing_shards\":4");
+        createVersionedIndex(right, 3, null);
+        createVersionedIndex(other, 2, "\"number_of_routing_shards\":8");
+        ResponseException shards = expectThrows(ResponseException.class, () -> compareIndices(left, right, 100, true));
+        assertEquals(400, shards.getResponse().getStatusLine().getStatusCode());
+        assertTrue(shards.getMessage().contains("incompatible_shard_counts"));
+        ResponseException routing = expectThrows(ResponseException.class, () -> compareIndices(left, other, 100, true));
+        assertEquals(400, routing.getResponse().getStatusLine().getStatusCode());
+        assertTrue(routing.getMessage().contains("incompatible_routing"));
+    }
+
+    private Map<String, Object> compareIndices(String left, String right, int maxMismatches, boolean includeDigest) throws IOException {
+        Request request = new Request("GET", "/_plugins/_index_digest/_compare");
+        request.addParameter("left_index", left);
+        request.addParameter("right_index", right);
+        request.addParameter("max_mismatches", Integer.toString(maxMismatches));
+        request.addParameter("include_digest", Boolean.toString(includeDigest));
+        return entityAsMap(client().performRequest(request));
+    }
+
+    @SuppressWarnings("unchecked")
+    private String routingForShard(String index, int shard) throws IOException {
+        for (int i = 0; i < 100; i++) {
+            String routing = "route-" + i;
+            Request request = new Request("GET", "/" + index + "/_search_shards");
+            request.addParameter("routing", routing);
+            Map<String, Object> state = entityAsMap(client().performRequest(request));
+            List<Object> copies = (List<Object>) list(state, "shards").get(0);
+            Map<String, Object> primary = (Map<String, Object>) copies.get(0);
+            if (((Number) primary.get("shard")).intValue() == shard) {
+                return routing;
+            }
+        }
+        throw new AssertionError("no routing key found for shard " + shard);
+    }
+
+    private void indexRoutedDoc(String index, String id, long version, String routing) throws IOException {
+        Request request = new Request("PUT", "/" + index + "/_doc/" + id);
+        request.addParameter("routing", routing);
+        request.setJsonEntity("{\"version_ts\":" + version + "}");
+        client().performRequest(request);
+    }
 
     public void testDigestsAreDeterministicAcrossSegmentLayoutsAndUpdates() throws IOException {
         String left = "index-digest-det-a";
@@ -386,6 +527,183 @@ public class IndexDigestIT extends OpenSearchRestTestCase {
         return entityAsMap(client().performRequest(request));
     }
 
+    public void testMissingDigestHistoryNeverComparesEqualInEitherMode() throws IOException {
+        String left = "index-digest-missing-history-a";
+        String right = "index-digest-missing-history-b";
+        configurePlugin(left, right);
+        for (String index : List.of(left, right)) {
+            createVersionedIndex(index);
+            indexDoc(index, "shared", 1000);
+            indexDoc(index, "frontier", FRONTIER_VERSION);
+        }
+        indexDoc(left, "different", 2000);
+        refresh(left);
+        refresh(right);
+        runOnce();
+
+        // Leave progress intact while removing the evidence it claimed was ready.
+        performSystemIndexRequest(new Request("POST", "/.index_digest/_refresh"));
+        Request erase = new Request("POST", "/.index_digest/_delete_by_query");
+        erase.addParameter("refresh", "true");
+        erase.setJsonEntity("{\"query\":{\"terms\":{\"type\":[\"bucket\",\"window_publication\"]}}}");
+        Map<String, Object> erased = entityAsMap(performSystemIndexRequest(erase));
+        assertTrue("the test must remove published history", ((Number) erased.get("deleted")).longValue() > 0);
+
+        ResponseException missingTree = expectThrows(ResponseException.class, () -> tree(left, 20, 0));
+        assertTrue(missingTree.getMessage().contains("missing_window_publication"));
+        Map<String, Object> explicit = compare(left, right);
+        assertEquals(Boolean.FALSE, explicit.get("comparable"));
+        assertEquals(Boolean.FALSE, explicit.get("equal"));
+        assertEquals("missing_window_publication", explicit.get("reason"));
+        Map<String, Object> whole = compareIndices(left, right, 100, true);
+        assertEquals(Boolean.FALSE, whole.get("comparable"));
+        assertEquals(Boolean.FALSE, whole.get("equal"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRecreatedStoreRejectsResurrectedProgress() throws IOException {
+        String left = "index-digest-recreated-a";
+        String right = "index-digest-recreated-b";
+        configurePlugin(left, right);
+        for (String index : List.of(left, right)) {
+            createVersionedIndex(index);
+            indexDoc(index, "shared", 1000);
+            indexDoc(index, "frontier", FRONTIER_VERSION);
+            refresh(index);
+        }
+        runOnce();
+        assertEquals(Boolean.TRUE, compare(left, right).get("equal"));
+        Request search = new Request("GET", "/.index_digest/_search");
+        search.addParameter("size", "10000");
+        List<Object> saved = list(sub(entityAsMap(performSystemIndexRequest(search)), "hits"), "hits");
+        Map<String, Object> mapping = sub(sub(entityAsMap(performSystemIndexRequest(
+                new Request("GET", "/.index_digest/_mapping"))), ".index_digest"), "mappings");
+        performSystemIndexRequest(new Request("DELETE", "/.index_digest"));
+        Request create = new Request("PUT", "/.index_digest");
+        create.setJsonEntity(json(Map.of("settings", Map.of("number_of_shards", 1, "number_of_replicas", 0),
+                "mappings", mapping)));
+        performSystemIndexRequest(create);
+        StringBuilder bulk = new StringBuilder();
+        for (Object value : saved) {
+            Map<String, Object> hit = (Map<String, Object>) value;
+            bulk.append(json(Map.of("index", Map.of("_index", ".index_digest", "_id", hit.get("_id"))))).append('\n');
+            bulk.append(json(sub(hit, "_source"))).append('\n');
+        }
+        Request restore = new Request("POST", "/_bulk");
+        restore.addParameter("refresh", "true");
+        restore.setJsonEntity(bulk.toString());
+        assertEquals(Boolean.FALSE, entityAsMap(performSystemIndexRequest(restore)).get("errors"));
+
+        Map<String, Object> result = compare(left, right);
+        assertEquals(Boolean.FALSE, result.get("comparable"));
+        assertEquals("digest_store_changed", result.get("reason"));
+        assertEquals(Boolean.FALSE, compareIndices(left, right, 100, true).get("equal"));
+        runOnce();
+        assertEquals(Boolean.TRUE, compare(left, right).get("equal"));
+    }
+
+    private static String json(Map<String, Object> source) throws IOException {
+        try (var builder = org.opensearch.common.xcontent.XContentFactory.jsonBuilder()) {
+            builder.map(source);
+            return org.opensearch.core.common.bytes.BytesReference.bytes(builder).utf8ToString();
+        }
+    }
+
+    public void testLateWriteBeforeBootstrapMinimumExtendsCoverage() throws IOException {
+        String left = "index-digest-earlier-a";
+        String right = "index-digest-earlier-b";
+        configurePlugin(left, right);
+        for (String index : List.of(left, right)) {
+            createVersionedIndex(index);
+            indexDoc(index, "shared", WINDOW + 1000);
+            indexDoc(index, "frontier", 4 * WINDOW + 7);
+            refresh(index);
+        }
+        runOnce();
+        assertEquals(Boolean.TRUE, compare(left, right).get("equal"));
+        indexDoc(left, "earlier", 1000);
+        refresh(left);
+        runOnce();
+        Map<String, Object> pending = compare(left, right);
+        assertEquals(Boolean.FALSE, pending.get("equal"));
+        assertEquals("pending_reseal", pending.get("reason"));
+        runOnce(); // Rebuild with explicit coverage for the earlier prefix.
+        runOnce(); // Complete the pending repair against that coverage.
+        Map<String, Object> result = compare(left, right);
+        assertEquals(Boolean.TRUE, result.get("comparable"));
+        assertEquals(Boolean.FALSE, result.get("equal"));
+        Map<?, ?> mismatch = (Map<?, ?>) list(result, "mismatches").get(0);
+        assertEquals("missing_right", mismatch.get("reason"));
+        assertEquals(0L, ((Number) mismatch.get("bucket_id")).longValue());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testStalePublicationCannotOverwriteResealedWindow() throws IOException {
+        String index = "index-digest-stale-publication";
+        configurePlugin(index);
+        createVersionedIndex(index);
+        indexDoc(index, "original", 1000);
+        indexDoc(index, "frontier", FRONTIER_VERSION);
+        refresh(index);
+        runOnce();
+        performSystemIndexRequest(new Request("POST", "/.index_digest/_refresh"));
+
+        Request search = new Request("GET", "/.index_digest/_search");
+        search.addParameter("seq_no_primary_term", "true");
+        search.setJsonEntity(json(Map.of("query", Map.of("bool", Map.of("filter", List.of(
+                Map.of("term", Map.of("type", "window_publication")),
+                Map.of("term", Map.of("allocation_id", primaryAllocationId(index))),
+                Map.of("term", Map.of("bucket_id", 0))))))));
+        List<Object> hits = list(sub(entityAsMap(performSystemIndexRequest(search)), "hits"), "hits");
+        assertEquals(1, hits.size());
+        Map<String, Object> oldPublication = (Map<String, Object>) hits.get(0);
+
+        indexDoc(index, "late", 3000);
+        refresh(index);
+        runOnce();
+        runOnce();
+        Map<String, Object> repairedRoot = sub(tree(index, 20, 0), "root");
+        assertEquals(2L, ((Number) repairedRoot.get("doc_count")).longValue());
+
+        Request stale = new Request("PUT", "/.index_digest/_doc/" + oldPublication.get("_id"));
+        stale.addParameter("if_seq_no", oldPublication.get("_seq_no").toString());
+        stale.addParameter("if_primary_term", oldPublication.get("_primary_term").toString());
+        stale.addParameter("refresh", "true");
+        stale.setJsonEntity(json(sub(oldPublication, "_source")));
+        org.opensearch.client.ResponseException conflict = expectThrows(org.opensearch.client.ResponseException.class,
+                () -> performSystemIndexRequest(stale));
+        assertEquals(409, conflict.getResponse().getStatusLine().getStatusCode());
+        assertEquals(repairedRoot.get("digest"), sub(tree(index, 20, 0), "root").get("digest"));
+    }
+
+    public void testTreeEndpointReturnsEmptyBeforeFirstSealedWindow() throws IOException {
+        String index = "index-digest-tree-unsealed";
+        configurePlugin(index);
+        createVersionedIndex(index);
+
+        Map<String, Object> beforeScan = tree(index, 20, 0);
+        assertTrue(beforeScan.containsKey("root"));
+        assertNull(beforeScan.get("root"));
+        assertEquals(Boolean.FALSE, beforeScan.get("truncated"));
+        Map<String, Object> missing = compare(index, index);
+        assertEquals("missing_progress", missing.get("reason"));
+        assertEquals(Boolean.FALSE, missing.get("equal"));
+
+        indexDoc(index, "unsealed", 1000);
+        refresh(index);
+        runOnce();
+
+        Map<String, Object> afterScan = tree(index, 20, 0);
+        assertTrue(afterScan.containsKey("root"));
+        assertNull(afterScan.get("root"));
+        assertEquals(Boolean.FALSE, afterScan.get("truncated"));
+        Map<String, Object> unsealed = compare(index, index);
+        assertEquals(Boolean.TRUE, sub(unsealed, "left").get("progress_found"));
+        assertEquals("no_common_sealed_bucket", unsealed.get("reason"));
+        assertEquals(Boolean.FALSE, unsealed.get("comparable"));
+        assertEquals(Boolean.FALSE, unsealed.get("equal"));
+    }
+
     public void testTreeEndpointReturnsSealedRoot() throws IOException {
         String index = "index-digest-tree-a";
         configurePlugin(index);
@@ -416,6 +734,15 @@ public class IndexDigestIT extends OpenSearchRestTestCase {
         assertEquals(Boolean.TRUE, tree.get("truncated"));
     }
 
+    private Response performSystemIndexRequest(Request request) throws IOException {
+        // Fault-injection tests deliberately access the store; all other warnings must still fail.
+        var options = request.getOptions().toBuilder();
+        options.setWarningsHandler(warnings -> warnings.stream().anyMatch(
+                warning -> SYSTEM_INDEX_ACCESS_WARNING.equals(warning) == false));
+        request.setOptions(options);
+        return client().performRequest(request);
+    }
+
     private void configurePlugin(String... indices) throws IOException {
         StringBuilder indexList = new StringBuilder();
         for (String index : indices) {
@@ -428,6 +755,7 @@ public class IndexDigestIT extends OpenSearchRestTestCase {
         request.setJsonEntity(
                 "{\"persistent\":{"
                         + "\"plugins.index_digest.enabled\":false,"
+                        + "\"plugins.index_digest.auto_reseal\":true,"
                         + "\"plugins.index_digest.indices\":[" + indexList + "],"
                         + "\"plugins.index_digest.max_top_buckets_per_run\":8"
                         + "}}"
@@ -441,9 +769,13 @@ public class IndexDigestIT extends OpenSearchRestTestCase {
 
     /** @param extraSettingsJson additional `"key":value` pairs for the settings object, or null */
     private void createVersionedIndex(String index, String extraSettingsJson) throws IOException {
+        createVersionedIndex(index, 1, extraSettingsJson);
+    }
+
+    private void createVersionedIndex(String index, int shards, String extraSettingsJson) throws IOException {
         Request request = new Request("PUT", "/" + index);
         request.setJsonEntity(
-                "{\"settings\":{\"number_of_shards\":1,\"number_of_replicas\":0"
+                "{\"settings\":{\"number_of_shards\":" + shards + ",\"number_of_replicas\":0"
                         + (extraSettingsJson == null ? "" : "," + extraSettingsJson) + "},"
                         + "\"mappings\":{\"properties\":{\"version_ts\":{\"type\":\"long\"}}}}"
         );

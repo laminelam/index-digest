@@ -20,7 +20,6 @@ import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.opensearch.action.support.replication.ReplicationResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
-import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
@@ -33,6 +32,7 @@ import org.opensearch.indexdigest.model.BucketDoc;
 import org.opensearch.indexdigest.model.DeleteEventDoc;
 import org.opensearch.indexdigest.model.LeafBucketDigest;
 import org.opensearch.indexdigest.model.ProgressDoc;
+import org.opensearch.indexdigest.model.ResealRequestDoc;
 import org.opensearch.indexdigest.model.ShardCopyKey;
 import org.opensearch.indexdigest.persistence.IndexDigestIndexDao;
 import org.opensearch.indexdigest.persistence.IndexDigestSystemIndex;
@@ -53,6 +53,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -72,8 +73,9 @@ public final class ShardScanner {
      * Digest/tree format generation. Bumped when persisted digests are no
      * longer comparable with earlier builds; progress from another format
      * self-heals via reset + rebuild.
+     * V4 adds fenced publications; the leaf digest encoding remains V3.
      */
-    public static final int FORMAT_VERSION = 3;
+    public static final int FORMAT_VERSION = 4;
 
     private static final int MAX_RESEALS_PER_TICK = 4;
 
@@ -150,7 +152,7 @@ public final class ShardScanner {
 
             ShardCopyKey enrichedKey = enrichKey(key, shard);
             long t = System.nanoTime();
-            try (Releasable ignored = () -> cleanupIfSystemIndexWasRecreated(enrichedKey)) {
+            try {
                 runScanTick(enrichedKey, shard);
             } finally {
                 logger.debug("index-digest step={} took_ms={}", "scanShardCopy", elapsedMs(t));
@@ -241,19 +243,6 @@ public final class ShardScanner {
         );
     }
 
-    private void cleanupIfSystemIndexWasRecreated(ShardCopyKey key) {
-        if (dao.consumeSystemIndexRecreated()) {
-            // .index_digest disappeared mid-tick and was recreated: anything this
-            // tick re-persisted (e.g. an advanced watermark) would sit over an
-            // otherwise empty store. Reset; the next tick bootstraps cleanly.
-            logger.warn(
-                    "index-digest reason=system_index_recreated resetting derived data for shard copy {}",
-                    key
-            );
-            dao.resetShardCopy(key);
-        }
-    }
-
     /**
      * Executes one scan tick for a single local shard copy.
      * <p>
@@ -268,6 +257,10 @@ public final class ShardScanner {
 
         validateBucketLevels();
         validateVersionFieldMapping(shard);
+
+        // A repair may only clear a request observed before acquiring its source snapshot.
+        // Requests created by late-arrival detection below are handled on the next tick.
+        List<ResealRequestDoc> pendingReseals = dao.searchPendingResealRequests(key);
 
         /*
          * Refresh policy belongs to the operator, so the scanner never forces a
@@ -314,31 +307,29 @@ public final class ShardScanner {
             }
 
             ProgressDoc progress = dao.getProgress(key);
-            /*
-             * A recreation observed up to this point is benign: nothing was
-             * written yet this tick, and a recreated store returns progress
-             * null, which bootstraps cleanly below. Only a recreation AFTER
-             * this read (caught by the tick-end check) can leave a resurrected
-             * watermark over an empty store.
-             */
-            dao.consumeSystemIndexRecreated();
-            if (progress == null) {
-                progress = ProgressDoc.initialForShardCopy(key, nowMillis, minLevel, maxLevel, FORMAT_VERSION);
-            } else if (needsReset(progress)) {
-                logger.warn(
-                        "index-digest reason=incompatible_progress resetting derived data for shard copy {} "
-                                + "progress_min_level={} progress_max_level={} progress_format={} "
-                                + "settings_min_level={} settings_max_level={} format={}",
-                        key,
-                        progress.minLevel,
-                        progress.maxLevel,
-                        progress.formatVersion,
-                        minLevel,
-                        maxLevel,
-                        FORMAT_VERSION
-                );
-                dao.resetShardCopy(key);
-                progress = ProgressDoc.initialForShardCopy(key, nowMillis, minLevel, maxLevel, FORMAT_VERSION);
+            String storeUuid = dao.systemIndexUuid();
+            if (progress == null || needsReset(progress) || storeUuid.equals(progress.storage.storeUuid()) == false) {
+                if (progress != null) {
+                    logger.warn("index-digest starting a new publication generation for shard copy {} "
+                            + "because its format, levels, or digest store changed", key);
+                }
+                ProgressDoc.StorageState oldState = progress == null
+                        ? ProgressDoc.StorageState.uninitialized() : progress.storage;
+                // Retire the old epoch atomically. Never purge documents a reader or an old request may still use.
+                progress = dao.upsertProgress(ProgressDoc.initialForShardCopy(key, nowMillis, minLevel, maxLevel, FORMAT_VERSION)
+                        .withStorage(new ProgressDoc.StorageState(storeUuid, UUID.randomUUID().toString(), -1L,
+                                oldState.seqNo(), oldState.primaryTerm())));
+            }
+
+            // A late arrival can precede the original bootstrap minimum. Rebuild under
+            // a new epoch so that the added prefix has explicit, contiguous coverage too.
+            long earliestRepair = pendingReseals.stream().mapToLong(request -> request.windowBucketId).min().orElse(Long.MAX_VALUE);
+            if (progress.storage.firstWindow() >= 0 && earliestRepair < progress.storage.firstWindow()) {
+                logger.warn("index-digest rebuilding shard copy {} to include earlier window {}", key, earliestRepair);
+                progress = dao.upsertProgress(ProgressDoc.initialForShardCopy(key, nowMillis, minLevel, maxLevel, FORMAT_VERSION)
+                        .withProcessedSeqNo(key, nowMillis, progress.lastProcessedSeqNo, progress.lastHarvestMaxExternalVersion)
+                        .withStorage(new ProgressDoc.StorageState(storeUuid, UUID.randomUUID().toString(), earliestRepair,
+                                progress.storage.seqNo(), progress.storage.primaryTerm())));
             }
 
             /*
@@ -369,7 +360,7 @@ public final class ShardScanner {
                         progress.lastProcessedSeqNo
                 );
                 progress = progress.rewindSealedWatermark(key, nowMillis, rewindTo);
-                dao.upsertProgress(progress);
+                progress = dao.upsertProgress(progress);
             }
 
             List<TombstoneHarvester.DeleteEvent> harvested =
@@ -459,17 +450,16 @@ public final class ShardScanner {
             if (visibleCheckpoint > progress.lastProcessedSeqNo) {
                 long harvestMaxExternalVersion = resolveMaxExternalVersion(searcher);
                 progress = progress.withProcessedSeqNo(key, nowMillis, visibleCheckpoint, harvestMaxExternalVersion);
-                dao.upsertProgress(progress);
+                progress = dao.upsertProgress(progress);
             }
 
             ensureRetentionLease(shard, key, progress.lastProcessedSeqNo + 1);
 
             List<DeleteEventDoc> pendingEvents = loadPendingEvents(key, progress);
 
-            int resealed = executePendingReseals(searcher, key, progress, nowMillis);
+            int resealed = executePendingReseals(searcher, key, progress, pendingReseals, nowMillis);
             if (resealed > 0) {
-                // Reseal replaced bucket docs with RefreshPolicy.NONE writes;
-                // make them visible to compare/tree readers promptly.
+                // Make the new publications and completion markers searchable together.
                 dao.refreshSystemIndex();
             }
 
@@ -486,7 +476,11 @@ public final class ShardScanner {
                 return;
             }
 
-            SealedLeafRun run = planSealedLeafRun(progress, effectiveRange.minExternalVersion, effectiveRange.maxExternalVersion);
+            long firstVersion = effectiveRange.minExternalVersion;
+            if (progress.lastSealedLeafBucketId < 0 && progress.storage.firstWindow() >= 0) {
+                firstVersion = Math.min(firstVersion, progress.storage.firstWindow());
+            }
+            SealedLeafRun run = planSealedLeafRun(progress, firstVersion, effectiveRange.maxExternalVersion);
 
             if (run.isEmpty()) {
                 dao.upsertProgress(progress.withUpdatedHeartbeat(key, nowMillis));
@@ -541,9 +535,9 @@ public final class ShardScanner {
      * pinning history forever.
      */
     private void requestResealWindows(ShardCopyKey key, Set<Long> windows, long nowMillis) {
-        List<org.opensearch.indexdigest.model.ResealRequestDoc> requests = new ArrayList<>();
+        List<ResealRequestDoc> requests = new ArrayList<>();
         for (long window : windows) {
-            requests.add(org.opensearch.indexdigest.model.ResealRequestDoc.pending(
+            requests.add(ResealRequestDoc.pending(
                     key.indexUUID, key.shardId, key.allocationId, window, nowMillis));
         }
         dao.upsertResealRequests(requests);
@@ -671,13 +665,12 @@ public final class ShardScanner {
                 }
             }
 
+            var publication = dao.prepareWindow(key, progress, topBucket);
             List<BucketDoc> allBuckets = computeWindowDocs(searcher, key, topBucket, windowEvents, maxObservedExternalVersion);
-            if (allBuckets.isEmpty() == false) {
-                dao.upsertBuckets(allBuckets);
-            }
+            dao.publishWindow(publication, allBuckets);
 
-            progress = progress.advance(key, nowMillis, leafRange.endBucket());
-            dao.upsertProgress(progress);
+            progress = dao.upsertProgress(progress.advance(key, nowMillis, leafRange.endBucket())
+                    .withStorage(progress.storage.startingAt(topBucket)));
             if (topBucket == endTopBucket) {
                 break;
             }
@@ -718,24 +711,24 @@ public final class ShardScanner {
 
     /**
      * Executes compare-requested reseals for this copy: recompute the window
-     * from current live data + retained delete events, replace its bucket docs
-     * (deleting any that no longer exist, e.g. a dissolved shadow's leaf), and
-     * mark the request done. Real divergence survives a reseal unchanged; the
+     * from current live data + retained delete events, publish a new immutable
+     * generation, and conditionally mark the request done. Old generations are
+     * retained for readers already using them. Real divergence survives a reseal; the
      * done marker's cooldown stops the compare path from re-requesting it.
      */
     private int executePendingReseals(
             Engine.Searcher searcher,
             ShardCopyKey key,
             ProgressDoc progress,
+            List<ResealRequestDoc> pending,
             long nowMillis
-    ) throws IOException {
-        List<org.opensearch.indexdigest.model.ResealRequestDoc> pending = dao.searchPendingResealRequests(key);
+    ) {
         if (pending.isEmpty()) {
             return 0;
         }
 
         int executed = 0;
-        for (org.opensearch.indexdigest.model.ResealRequestDoc request : pending) {
+        for (ResealRequestDoc request : pending) {
             if (executed >= MAX_RESEALS_PER_TICK) {
                 break;
             }
@@ -747,20 +740,17 @@ public final class ShardScanner {
             }
 
             try {
-                executeReseal(searcher, key, progress, request, leafRange);
+                executeReseal(searcher, key, progress, request);
+                dao.completeReseal(request, nowMillis);
             } catch (Exception e) {
-                // A reseal must never wedge the copy's regular sealing (e.g. a
-                // dense window tripping the read fail-fast). Give up on this
-                // request; the mismatch stays visible in compare, and the
-                // cooldown allows a future retry.
+                // Keep the invalidation visible until a complete replacement is published.
                 logger.warn(
-                        "index-digest reseal failed for window {} of shard copy {}; giving up on this request",
+                        "index-digest reseal failed for window {} of shard copy {}; leaving request pending",
                         request.windowBucketId,
                         key,
                         e
                 );
             }
-            dao.upsertResealRequest(request.done(nowMillis));
             executed++;
         }
         return executed;
@@ -770,9 +760,9 @@ public final class ShardScanner {
             Engine.Searcher searcher,
             ShardCopyKey key,
             ProgressDoc progress,
-            org.opensearch.indexdigest.model.ResealRequestDoc request,
-            BucketRange leafRange
+            ResealRequestDoc request
     ) throws IOException {
+        var publication = dao.prepareWindow(key, progress, request.windowBucketId);
         long windowEndExclusive = bucketMath.nextBucket(request.windowBucketId, maxLevel);
         List<DeleteEventDoc> events =
                 dao.searchDeleteEventsInRange(key, request.windowBucketId, windowEndExclusive);
@@ -784,39 +774,13 @@ public final class ShardScanner {
         long sealedByMarker = bucketMath.nextBucket(progress.lastSealedLeafBucketId, minLevel);
         List<BucketDoc> newDocs = computeWindowDocs(searcher, key, request.windowBucketId, eventEntries, sealedByMarker);
 
-        Set<String> newIds = new java.util.HashSet<>();
-        for (BucketDoc doc : newDocs) {
-            newIds.add(doc.id);
-        }
-        List<BucketDoc> existing = dao.searchBucketDocsForSubtree(
-                key.indexUUID,
-                key.shardId,
-                key.allocationId,
-                minLevel,
-                maxLevel,
-                leafRange.startBucket(),
-                leafRange.endBucket()
-        );
-        List<String> staleIds = new ArrayList<>();
-        for (BucketDoc doc : existing) {
-            if (newIds.contains(doc.id) == false) {
-                staleIds.add(doc.id);
-            }
-        }
-
-        // Upsert first, delete stale after: a concurrent reader between the two
-        // sees extra docs (harmless duplicates at worst), never a missing root.
-        if (newDocs.isEmpty() == false) {
-            dao.upsertBuckets(newDocs);
-        }
-        dao.deleteDocsByIds(staleIds);
+        dao.publishWindow(publication, newDocs);
 
         logger.warn(
-                "index-digest reason=reseal window={} shard copy {} new_docs={} stale_docs={}",
+                "index-digest reason=reseal window={} shard copy {} new_docs={}",
                 request.windowBucketId,
                 key,
-                newDocs.size(),
-                staleIds.size()
+                newDocs.size()
         );
     }
 
@@ -1032,6 +996,7 @@ public final class ShardScanner {
     private boolean needsReset(ProgressDoc progress) {
         return progress.minLevel != minLevel
                 || progress.maxLevel != maxLevel
+                || progress.storage.generation() == null
                 || progress.formatVersion != FORMAT_VERSION;
     }
 

@@ -48,7 +48,8 @@ RFC: [opensearch-project/OpenSearch#20889](https://github.com/opensearch-project
 Contract violations are detected, not silently absorbed: a write or delete
 below the sealed watermark triggers a logged reseal of only the affected
 window(s) of that shard copy's tree (`reason=late_write` /
-`reason=late_delete_event`); the rest of the tree is never rebuilt.
+`reason=late_delete_event`). If an arrival predates the tree's original starting
+window, the copy rebuilds under a new generation to include that earlier coverage.
 
 ## Supported comparison modes
 
@@ -73,8 +74,8 @@ The tool's rule is: *report honestly, heal automatically, never lie silently.*
 
 - **Late writes / late deletes** (below the sealed watermark): detected the
   tick they arrive; only the window(s) they fall in are resealed, folding
-  them at their proper buckets. Repair cost tracks the span of the damage,
-  never the size or age of the index.
+  them at their proper buckets. An arrival before the original coverage start
+  requires a rebuild rather than a single-window reseal.
 - **Seal-timing shadows**: two clusters seal the same window at slightly
   different moments around a replicated delete; the resulting artifact is
   detected by `_compare`, which enqueues an automatic **reseal** of just that
@@ -85,7 +86,8 @@ The tool's rule is: *report honestly, heal automatically, never lie silently.*
   strictly read-only.
 - **Config/format changes, history gaps, system-index loss**: the affected
   copy resets and rebuilds. Delete events are retained permanently and are
-  re-folded on rebuild.
+  re-folded on rebuild while the system index survives. Deleting that index
+  also deletes its retained events; already-purged tombstones cannot be recovered.
 - Scan ticks fire at **UTC wall-clock boundaries** on every node, so
   independent clusters seal within NTP skew of each other, shrinking
   seal-timing exposure from minutes to seconds.
@@ -95,6 +97,7 @@ The tool's rule is: *report honestly, heal automatically, never lie silently.*
 | Endpoint | Purpose |
 |---|---|
 | `GET /_plugins/_index_digest/{index}/_tree?shard_id=&allocation_id=&root_level=&root_bucket=&depth=` | Inspect a subtree of one copy's hash tree |
+| `GET /_plugins/_index_digest/_compare?left_index=&right_index=` | Discover and compare matching primary shards of two indices |
 | `GET /_plugins/_index_digest/_compare?left_index=&left_shard_id=&left_allocation_id=&right_...&root_level=&max_mismatches=` | Compare two copies' trees up to the common sealed watermark; drills down to the differing leaf buckets |
 | `POST /_plugins/_index_digest/_run_once` | Trigger one synchronous scan of all allowlisted local shard copies |
 | `GET /_plugins/_index_digest/_status` | Scheduler status |
@@ -104,6 +107,72 @@ reasons (`missing_left` / `missing_right` / `digest_mismatch` /
 `metadata_mismatch`), each side's watermark, levels, format version and
 `last_seen_epoch_millis`, plus `reseal_requested_windows` when auto-heal
 was triggered.
+
+### Consistent tree publication
+
+Both comparison modes read published trees, not arbitrary bucket documents.
+The scanner writes a window's nodes under a fresh immutable generation, then
+conditionally publishes its root and per-level node counts. Only after that
+publication succeeds does it conditionally advance progress. Empty top windows
+have an explicit publication; their leaf trees remain sparse.
+
+Each side's progress, window publications, and pending repairs are read in one
+primary search view. Reads validate contiguous coverage and the system index
+UUID. Drill-down uses the selected immutable node generations and verifies
+their counts. Missing history, incomplete searches, a replaced store, or pending
+repairs in the compared range return `comparable: false, equal: false`, not an
+empty-tree match. A failed repair stays pending, and completing an older request
+cannot clear a newer request for the same window.
+
+Progress format **4** enables this publication protocol; the leaf hash encoding
+remains V3. Existing progress rebuilds under a new generation on the next scan.
+During rebuilding, comparisons cover only the common newly sealed range.
+
+### Whole-index comparison
+
+```http
+GET /_plugins/_index_digest/_compare?left_index=events-east&right_index=events-west&max_mismatches=100&include_digest=false
+```
+
+With no shard/allocation selectors, `_compare` discovers primary copies from
+one cluster-state snapshot and compares shard 0 with shard 0, shard 1 with
+shard 1, and so on. Both indices must be concrete, open indices in the same
+cluster, with matching primary shard counts, `number_of_routing_shards`, and
+`routing_partition_size`. Aliases and wildcard expressions are not accepted.
+Producers must also use the same document routing values on both sides;
+matching index settings cannot establish that contract. Differently
+partitioned indices require a separate comparison design.
+
+The response has `mode: "index"`, `copy_selection: "primary"`, summary fields
+`comparable`, `equal`, `truncated`, `mismatch_count`, `shard_count`,
+`divergent_shards`, and `unavailable_shards`, plus an ordered `shards` array.
+Each entry identifies the shard and selected allocation IDs. Its `comparison`
+contains the existing copy-level response, including divergent leaf buckets,
+coverage watermarks, and any automatic reseal requests.
+
+- `equal: true` means all shard pairs were comparable and equal within their
+  respective common sealed ranges. The `comparison_scope` is explicitly
+  `common_sealed_windows_per_shard`; it does not certify unsealed tails or a
+  single atomic snapshot of the entire index. Inspect each pair's coverage
+  and `last_seen_epoch_millis` before relying on the result.
+- Missing progress, incompatible digest configurations, or no common sealed
+  range make that shard non-comparable, never equal. Unavailable primaries
+  produce `primary_unavailable`; replicas are not silently substituted.
+  Primary allocations, primary terms, and index UUIDs are checked again before returning;
+  replaced copies produce `primary_changed` and must be retried.
+- `max_mismatches` (default 100, maximum 1000) is a **request-wide** budget.
+  Shard pairs run sequentially. After the budget is consumed, remaining
+  pairs report `mismatch_limit_reached`, and `truncated` is true. The
+  `unavailable_shards` count includes all non-comparable or skipped pairs;
+  inspect their reasons to distinguish missing coverage from budget limits.
+- Scanning is not triggered automatically. Enable scanning for both indices
+  and let their trees build first. Auto-reseal behavior is unchanged and can
+  be disabled with `plugins.index_digest.auto_reseal: false`.
+
+To diagnose a specific primary or replica, supply **all four** selectors:
+`left_shard_id`, `left_allocation_id`, `right_shard_id`, and
+`right_allocation_id`. This retains the existing explicit-copy response and
+replica comparison restrictions. Partial selector sets are rejected.
 
 ## Settings (`plugins.index_digest.*`)
 
@@ -134,6 +203,12 @@ was triggered.
   scanned: reader wrappers would distort digests.
 - Stale trees of relocated-away allocations are not yet cleaned up
   automatically.
+- Replaced and abandoned node generations are retained so in-flight reads and
+  delayed writes cannot interfere. Reseals and rebuilds therefore consume extra
+  disk space; automatic generation cleanup is not implemented yet.
+- A publication or descendant read is capped at 10,000 hits. Exceeding the cap
+  returns a non-comparable result rather than silently dropping history.
+  Streaming/PIT reads and same-UUID snapshot-restore detection remain follow-ups.
 
 ## Build & test
 

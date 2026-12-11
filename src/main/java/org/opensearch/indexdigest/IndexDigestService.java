@@ -26,6 +26,9 @@ import org.opensearch.indexdigest.scan.ShardScanner;
 import org.opensearch.indexdigest.tree.IndexDigestCompareRequest;
 import org.opensearch.indexdigest.tree.IndexDigestCompareResult;
 import org.opensearch.indexdigest.tree.IndexDigestDiffer;
+import org.opensearch.indexdigest.tree.IndexComparator;
+import org.opensearch.indexdigest.tree.IndexComparisonRequest;
+import org.opensearch.indexdigest.tree.IndexComparisonResult;
 import org.opensearch.indexdigest.tree.TreeBuilder;
 import org.opensearch.indexdigest.tree.TreeRequest;
 import org.opensearch.indexdigest.tree.TreeView;
@@ -212,113 +215,132 @@ public class IndexDigestService extends AbstractLifecycleComponent {
             Consumer<Exception> onFailure
     ) {
         threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
-            IndexDigestCompareResult result;
+            final IndexDigestCompareResult result;
             try {
-                String leftIndexUuid = resolveIndexUuid(request.leftIndex);
-                String rightIndexUuid = resolveIndexUuid(request.rightIndex);
-
-                ShardCopyKey leftKey = new ShardCopyKey(leftIndexUuid, request.leftShardId, request.leftAllocationId);
-                ShardCopyKey rightKey = new ShardCopyKey(rightIndexUuid, request.rightShardId, request.rightAllocationId);
-
-                ProgressDoc leftProgress = dao.getProgress(leftKey);
-                ProgressDoc rightProgress = dao.getProgress(rightKey);
-
-                /*
-                 * Keep this order: realtime progress GET first, then refresh bucket searches.
-                 * The scanner writes bucket docs before progress, so any progress watermark
-                 * observed here has already had its bucket writes submitted.
-                 */
-                dao.refreshSystemIndex();
-
-                IndexDigestCompareResult.Side left = side(
-                        request.leftIndex,
-                        leftIndexUuid,
-                        request.leftShardId,
-                        request.leftAllocationId,
-                        leftProgress
-                );
-                IndexDigestCompareResult.Side right = side(
-                        request.rightIndex,
-                        rightIndexUuid,
-                        request.rightShardId,
-                        request.rightAllocationId,
-                        rightProgress
-                );
-
-                /*
-                 * Read paths never mutate derived data: incompatible progress is only
-                 * reported here, and the owning node's scanner (under its in-flight
-                 * guard) is the single actor that resets and rebuilds it. Level
-                 * compatibility is judged from the persisted progress of the two
-                 * sides against each other, not against this coordinating node's
-                 * settings, so compare works regardless of which node serves it.
-                 */
-                CompareLevels levels = resolveCompareLevels(leftProgress, rightProgress, minLevel, maxLevel);
-                int rootLevel = request.rootLevel == IndexDigestCompareRequest.DEFAULT_ROOT_LEVEL
-                        ? levels.maxLevel
-                        : request.rootLevel;
-
-                if (levels.incompatible) {
-                    result = IndexDigestCompareResult.notComparable(
-                            "incompatible_progress_levels",
-                            levels.minLevel,
-                            rootLevel,
-                            request.maxMismatches,
-                            Math.min(left.lastSealedLeafBucketId, right.lastSealedLeafBucketId),
-                            left,
-                            right
-                    );
-                } else {
-                    validateCompareLevels(rootLevel, levels.minLevel, levels.maxLevel);
-
-                    IndexDigestDiffer differ = new IndexDigestDiffer(bucketMath, levels.minLevel, levels.maxLevel);
-                    result = differ.compare(
-                            left,
-                            right,
-                            rootLevel,
-                            request.maxMismatches,
-                            (level, start, end) -> dao.searchBucketDocsAtLevel(
-                                    leftIndexUuid,
-                                    request.leftShardId,
-                                    request.leftAllocationId,
-                                    level,
-                                    start,
-                                    end
-                            ),
-                            (level, start, end) -> dao.searchBucketDocsAtLevel(
-                                    rightIndexUuid,
-                                    request.rightShardId,
-                                    request.rightAllocationId,
-                                    level,
-                                    start,
-                                    end
-                            )
-                    );
-
-                    if (autoReseal && result.equal == false && result.mismatches.isEmpty() == false) {
-                        List<Long> requested = requestResealsForMismatches(
-                                result,
-                                levels.maxLevel,
-                                leftIndexUuid,
-                                request.leftShardId,
-                                request.leftAllocationId,
-                                rightIndexUuid,
-                                request.rightShardId,
-                                request.rightAllocationId
-                        );
-                        if (requested.isEmpty() == false) {
-                            result = result.withResealRequestedWindows(requested);
-                        }
-                    }
-                }
+                result = compareShardCopies(request, resolveIndexUuid(request.leftIndex), resolveIndexUuid(request.rightIndex));
             } catch (Exception e) {
                 onFailure.accept(e);
                 return;
             }
-            // Outside the try: a failure while sending the success response must
-            // not trigger a second response on the same channel via onFailure.
             onSuccess.accept(result);
         });
+    }
+
+    /** Discovers and compares primary pairs without changing the explicit-copy API. */
+    public void compareIndicesAsync(
+            IndexComparisonRequest request,
+            Consumer<IndexComparisonResult> onSuccess,
+            Consumer<Exception> onFailure
+    ) {
+        threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
+            final IndexComparisonResult result;
+            try {
+                result = new IndexComparator(clusterService::state, this::compareShardCopies).compare(request);
+            } catch (Exception e) {
+                onFailure.accept(e);
+                return;
+            }
+            onSuccess.accept(result);
+        });
+    }
+
+    private IndexDigestCompareResult compareShardCopies(
+            IndexDigestCompareRequest request,
+            String leftIndexUuid,
+            String rightIndexUuid
+    ) {
+        IndexDigestCompareResult result;
+        ShardCopyKey leftKey = new ShardCopyKey(leftIndexUuid, request.leftShardId, request.leftAllocationId);
+        ShardCopyKey rightKey = new ShardCopyKey(rightIndexUuid, request.rightShardId, request.rightAllocationId);
+
+        ProgressDoc leftProgress = dao.getProgress(leftKey);
+        ProgressDoc rightProgress = dao.getProgress(rightKey);
+
+        /*
+         * Realtime GETs provide advisory levels/coverage. Refresh makes acknowledged
+         * publications searchable, but is not the correctness boundary: each reader
+         * validates progress and window publications together in one primary view.
+         */
+        dao.refreshSystemIndex();
+
+        IndexDigestCompareResult.Side left = side(
+                request.leftIndex,
+                leftIndexUuid,
+                request.leftShardId,
+                request.leftAllocationId,
+                leftProgress
+        );
+        IndexDigestCompareResult.Side right = side(
+                request.rightIndex,
+                rightIndexUuid,
+                request.rightShardId,
+                request.rightAllocationId,
+                rightProgress
+        );
+
+        /*
+         * Read paths never mutate derived data: incompatible progress is only
+         * reported here, and the owning node's scanner (under its in-flight
+         * guard) is the single actor that resets and rebuilds it. Level
+         * compatibility is judged from the persisted progress of the two
+         * sides against each other, not against this coordinating node's
+         * settings, so compare works regardless of which node serves it.
+         */
+        CompareLevels levels = resolveCompareLevels(leftProgress, rightProgress, minLevel, maxLevel);
+        int rootLevel = request.rootLevel == IndexDigestCompareRequest.DEFAULT_ROOT_LEVEL
+                ? levels.maxLevel
+                : request.rootLevel;
+
+        if (levels.incompatible) {
+            result = IndexDigestCompareResult.notComparable(
+                    "incompatible_progress_levels",
+                    levels.minLevel,
+                    rootLevel,
+                    request.maxMismatches,
+                    Math.min(left.lastSealedLeafBucketId, right.lastSealedLeafBucketId),
+                    left,
+                    right
+            );
+        } else {
+            validateCompareLevels(rootLevel, levels.minLevel, levels.maxLevel);
+
+            IndexDigestDiffer differ = new IndexDigestDiffer(bucketMath, levels.minLevel, levels.maxLevel);
+            try {
+                var leftSnapshot = dao.readPublishedTree(leftKey, leftProgress);
+                var rightSnapshot = dao.readPublishedTree(rightKey, rightProgress);
+                result = differ.compare(
+                    left,
+                    right,
+                    rootLevel,
+                    request.maxMismatches,
+                    leftSnapshot,
+                    rightSnapshot
+                );
+            } catch (org.opensearch.indexdigest.persistence.IncompleteDigestException e) {
+                result = IndexDigestCompareResult.notComparable(e.getMessage(), levels.minLevel, rootLevel,
+                        request.maxMismatches, Math.min(left.lastSealedLeafBucketId, right.lastSealedLeafBucketId), left, right);
+            } catch (org.opensearch.index.IndexNotFoundException e) {
+                result = IndexDigestCompareResult.notComparable("digest_store_changed", levels.minLevel, rootLevel,
+                        request.maxMismatches, Math.min(left.lastSealedLeafBucketId, right.lastSealedLeafBucketId), left, right);
+            }
+
+            if (autoReseal && result.equal == false && result.mismatches.isEmpty() == false) {
+                List<Long> requested = requestResealsForMismatches(
+                        result,
+                        levels.maxLevel,
+                        leftIndexUuid,
+                        request.leftShardId,
+                        request.leftAllocationId,
+                        rightIndexUuid,
+                        request.rightShardId,
+                        request.rightAllocationId
+                );
+                if (requested.isEmpty() == false) {
+                    result = result.withResealRequestedWindows(requested);
+                }
+            }
+        }
+        return result;
     }
 
     /**

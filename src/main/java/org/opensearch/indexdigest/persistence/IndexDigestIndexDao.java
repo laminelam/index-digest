@@ -28,14 +28,10 @@ import org.opensearch.indexdigest.model.ProgressDoc;
 import org.opensearch.indexdigest.model.ResealRequestDoc;
 import org.opensearch.indexdigest.model.ShardCopyKey;
 import org.opensearch.index.IndexNotFoundException;
-import org.opensearch.index.reindex.BulkByScrollResponse;
-import org.opensearch.index.reindex.DeleteByQueryAction;
-import org.opensearch.index.reindex.DeleteByQueryRequest;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.opensearch.common.xcontent.XContentFactory.jsonBuilder;
@@ -46,13 +42,13 @@ import static org.opensearch.common.xcontent.XContentFactory.jsonBuilder;
  * Production notes:
  * - The system index may be deleted externally.
  * - indexEnsured is only an optimization, not a correctness guarantee.
- * - Every operation retries once after IndexNotFoundException.
+ * - Bootstrap and idempotent event operations retry once after IndexNotFoundException.
+ * - Progress and window publication use conditional writes outside this retry policy.
  * - Index creation is idempotent and handles races.
  */
 public final class IndexDigestIndexDao {
     private static final Logger logger = LogManager.getLogger(IndexDigestIndexDao.class);
     private static final int MAX_TREE_BUCKET_DOCS = 10_000;
-    private static final int MAX_BUCKET_DOCS_PER_LEVEL_RANGE = 10_000;
     private static final String MAPPING_DRIFT_MESSAGE =
             "index-digest system index mapping is incompatible; delete and rebuild " + IndexDigestSystemIndex.INDEX_NAME;
 
@@ -60,13 +56,14 @@ public final class IndexDigestIndexDao {
 
     private final PluginClient pluginClient;
     private final ThreadPool threadPool;
+    private final DigestPublicationStore publications;
     private final AtomicBoolean indexEnsured = new AtomicBoolean(false);
-    private final AtomicBoolean systemIndexRecreated = new AtomicBoolean(false);
     private volatile long lastMappingVerifyEpochMillis = 0L;
 
     public IndexDigestIndexDao(PluginClient pluginClient, ThreadPool threadPool) {
         this.pluginClient = pluginClient;
         this.threadPool = threadPool;
+        this.publications = new DigestPublicationStore(pluginClient);
     }
 
     public ProgressDoc getProgress(ShardCopyKey key) {
@@ -74,41 +71,42 @@ public final class IndexDigestIndexDao {
             String id = IndexDigestIds.progressId(key.indexUUID, key.shardId, key.allocationId);
 
             GetResponse response = pluginClient.client()
-                    .get(new GetRequest(IndexDigestSystemIndex.INDEX_NAME, id))
+                    .get(new GetRequest(IndexDigestSystemIndex.INDEX_NAME, id).preference("_primary"))
                     .actionGet();
 
             if (response.isExists() == false) {
                 return null;
             }
 
-            return ProgressDoc.fromSource(id, response.getSourceAsMap());
+            ProgressDoc progress = ProgressDoc.fromSource(id, response.getSourceAsMap());
+            return progress.withStorage(progress.storage.withToken(response.getSeqNo(), response.getPrimaryTerm()));
         });
     }
 
-    public void upsertProgress(ProgressDoc doc) {
-        withSystemIndexRetry(() -> {
-            IndexRequest req = new IndexRequest(IndexDigestSystemIndex.INDEX_NAME)
-                    .id(doc.id)
-                    .source(doc.toSource())
-                    .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE);
+    public ProgressDoc upsertProgress(ProgressDoc doc) {
+        return publications.saveProgress(doc);
+    }
 
-            pluginClient.client().index(req).actionGet();
+    public String systemIndexUuid() {
+        return withSystemIndexRetry(() -> {
             maybeVerifySystemIndexMapping();
-            return null;
+            return pluginClient.client().admin().indices().getSettings(
+                new org.opensearch.action.admin.indices.settings.get.GetSettingsRequest()
+                        .indices(IndexDigestSystemIndex.INDEX_NAME).names("index.uuid")
+            ).actionGet().getSetting(IndexDigestSystemIndex.INDEX_NAME, "index.uuid");
         });
     }
 
-    public void upsertBucket(BucketDoc doc) {
-        withSystemIndexRetry(() -> {
-            IndexRequest req = new IndexRequest(IndexDigestSystemIndex.INDEX_NAME)
-                    .id(doc.id)
-                    .source(doc.toSource())
-                    .setRefreshPolicy(WriteRequest.RefreshPolicy.NONE);
+    public DigestPublicationStore.WindowWrite prepareWindow(ShardCopyKey key, ProgressDoc progress, long window) {
+        return publications.prepareWindow(key, progress, window);
+    }
 
-            pluginClient.client().index(req).actionGet();
-            maybeVerifySystemIndexMapping();
-            return null;
-        });
+    public void publishWindow(DigestPublicationStore.WindowWrite write, List<BucketDoc> nodes) {
+        publications.publishWindow(write, nodes);
+    }
+
+    public PublishedTreeSnapshot readPublishedTree(ShardCopyKey key, ProgressDoc progress) {
+        return publications.snapshot(key, progress);
     }
 
     public void refreshSystemIndex() {
@@ -118,53 +116,6 @@ public final class IndexDigestIndexDao {
                     .actionGet();
             return null;
         });
-    }
-
-    public void upsertBuckets(List<BucketDoc> docs) {
-        if (docs == null || docs.isEmpty()) return;
-
-        final int MAX_ACTIONS = 1000;
-        final long MAX_BYTES = 5 * 1024 * 1024; // 5MB
-
-        long t0 = System.nanoTime();
-        withSystemIndexRetry(() -> {
-            BulkRequest bulk = new BulkRequest();
-            bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.NONE);
-
-            int actions = 0;
-            long bytes = 0;
-
-            for (BucketDoc doc : docs) {
-                IndexRequest req = new IndexRequest(IndexDigestSystemIndex.INDEX_NAME)
-                        .id(doc.id)
-                        .source(doc.toSource());
-
-                bulk.add(req);
-
-                actions++;
-                bytes += req.source().length(); // rough size
-
-                if (actions >= MAX_ACTIONS || bytes >= MAX_BYTES) {
-                    executeBulk(bulk);
-                    bulk = new BulkRequest();
-                    bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.NONE);
-                    actions = 0;
-                    bytes = 0;
-                }
-            }
-
-            if (actions > 0) {
-                executeBulk(bulk);
-            }
-
-            maybeVerifySystemIndexMapping();
-            return null;
-        });
-        logger.debug(
-                "index-digest step=upsertBuckets total_docs={} total_ms={}",
-                docs.size(),
-                elapsedMs(t0)
-        );
     }
 
     private void executeBulk(BulkRequest bulk) {
@@ -188,10 +139,6 @@ public final class IndexDigestIndexDao {
         }
     }
 
-    private static long elapsedMs(long startNanos) {
-        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-    }
-
     private <T> T withSystemIndexRetry(SystemIndexOperation<T> op) {
         try {
             ensureSystemIndex();
@@ -208,11 +155,6 @@ public final class IndexDigestIndexDao {
 
             invalidateSystemIndexCache();
             ensureSystemIndex();
-            // The scanner consumes this at tick end: derived state written after
-            // a mid-tick recreation must not survive as a watermark over an
-            // otherwise empty store.
-            systemIndexRecreated.set(true);
-
             return pluginClient.runAsResult(op::run);
         }
     }
@@ -289,6 +231,12 @@ public final class IndexDigestIndexDao {
                 .startObject("last_processed_seq_no").field("type", "long").endObject()
                 .startObject("format_version").field("type", "integer").endObject()
                 .startObject("last_harvest_max_external_version").field("type", "long").endObject()
+                .startObject("store_uuid").field("type", "keyword").endObject()
+                .startObject("tree_generation").field("type", "keyword").endObject()
+                .startObject("node_generation").field("type", "keyword").endObject()
+                .startObject("first_sealed_window").field("type", "long").endObject()
+                .startObject("published_root").field("type", "object").field("enabled", false).endObject()
+                .startObject("level_counts").field("type", "object").field("enabled", false).endObject()
 
                 .startObject("seq_no").field("type", "long").endObject()
                 .startObject("event_doc_id").field("type", "keyword").endObject()
@@ -318,10 +266,6 @@ public final class IndexDigestIndexDao {
         indexEnsured.set(false);
     }
 
-    public boolean consumeSystemIndexRecreated() {
-        return systemIndexRecreated.getAndSet(false);
-    }
-
     /**
      * Additively updates the mapping of an existing system index so that fields
      * introduced by newer plugin versions are mapped with their canonical types
@@ -344,58 +288,6 @@ public final class IndexDigestIndexDao {
                     e
             );
         }
-    }
-
-    public void resetShardCopy(ShardCopyKey key) {
-        // Derived docs are written with RefreshPolicy.NONE; without a refresh
-        // the delete-by-query below can miss the most recent ones.
-        refreshSystemIndex();
-        withSystemIndexRetry(() -> {
-            org.opensearch.index.query.BoolQueryBuilder q =
-                    org.opensearch.index.query.QueryBuilders.boolQuery()
-                            .filter(org.opensearch.index.query.QueryBuilders.termQuery("index_uuid", key.indexUUID))
-                            .filter(org.opensearch.index.query.QueryBuilders.termQuery("shard_id", key.shardId))
-                            .filter(org.opensearch.index.query.QueryBuilders.termQuery("allocation_id", key.allocationId))
-                            /*
-                             * delete_event docs are deliberately NOT reset: they are
-                             * immutable operation history, and the rebuild re-folds
-                             * them (their tombstones may already be merged away, so
-                             * they are the only durable copy). Losing them would
-                             * manufacture permanent false divergence against peers
-                             * that kept theirs.
-                             */
-                            .should(org.opensearch.index.query.QueryBuilders.termQuery("type", ProgressDoc.TYPE))
-                            .should(org.opensearch.index.query.QueryBuilders.termQuery("type", BucketDoc.TYPE))
-                            .should(org.opensearch.index.query.QueryBuilders.termQuery("type", ResealRequestDoc.TYPE))
-                            .minimumShouldMatch(1);
-
-            DeleteByQueryRequest req = new DeleteByQueryRequest(IndexDigestSystemIndex.INDEX_NAME)
-                    .setQuery(q)
-                    .setRefresh(true)
-                    .setAbortOnVersionConflict(false);
-
-            BulkByScrollResponse response = pluginClient.client()
-                    .execute(DeleteByQueryAction.INSTANCE, req)
-                    .actionGet();
-
-            if (response.isTimedOut()
-                    || response.getBulkFailures().isEmpty() == false
-                    || response.getSearchFailures().isEmpty() == false) {
-                throw new IllegalStateException(
-                        "Failed resetting index-digest shard copy " + key
-                                + " bulkFailures=" + response.getBulkFailures()
-                                + " searchFailures=" + response.getSearchFailures()
-                                + " timedOut=" + response.isTimedOut()
-                );
-            }
-
-            logger.warn(
-                    "index-digest reason=incompatible_progress_levels reset shard copy {} deleted_docs={}",
-                    key,
-                    response.getDeleted()
-            );
-            return null;
-        });
     }
 
     /**
@@ -461,6 +353,12 @@ public final class IndexDigestIndexDao {
         requireFieldType(properties, "last_processed_seq_no", "long");
         requireFieldType(properties, "format_version", "integer");
         requireFieldType(properties, "last_harvest_max_external_version", "long");
+        requireFieldType(properties, "store_uuid", "keyword");
+        requireFieldType(properties, "tree_generation", "keyword");
+        requireFieldType(properties, "node_generation", "keyword");
+        requireFieldType(properties, "first_sealed_window", "long");
+        requireFieldType(properties, "published_root", "object");
+        requireFieldType(properties, "level_counts", "object");
         requireFieldType(properties, "delete_event_count", "long");
         requireFieldType(properties, "seq_no", "long");
         requireFieldType(properties, "event_doc_id", "keyword");
@@ -578,11 +476,16 @@ public final class IndexDigestIndexDao {
 
                 org.opensearch.action.search.SearchRequest req =
                         new org.opensearch.action.search.SearchRequest(IndexDigestSystemIndex.INDEX_NAME)
+                                .preference("_primary").allowPartialSearchResults(false)
                                 .source(source);
 
                 org.opensearch.action.search.SearchResponse res =
                         pluginClient.client().search(req).actionGet();
 
+                if (res.isTimedOut() || Boolean.TRUE.equals(res.isTerminatedEarly())
+                        || res.getFailedShards() != 0 || res.getTotalShards() != 1 || res.getSuccessfulShards() != 1) {
+                    throw new IncompleteDigestException("incomplete_delete_event_read");
+                }
                 org.opensearch.search.SearchHit[] hits = res.getHits().getHits();
                 if (hits.length == 0) {
                     break;
@@ -603,27 +506,6 @@ public final class IndexDigestIndexDao {
         });
     }
 
-    public void deleteDocsByIds(List<String> docIds) {
-        if (docIds == null || docIds.isEmpty()) return;
-
-        withSystemIndexRetry(() -> {
-            BulkRequest bulk = new BulkRequest();
-            bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.NONE);
-            for (String docId : docIds) {
-                bulk.add(new org.opensearch.action.delete.DeleteRequest(IndexDigestSystemIndex.INDEX_NAME, docId));
-                if (bulk.numberOfActions() >= 1000) {
-                    executeBulk(bulk);
-                    bulk = new BulkRequest();
-                    bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.NONE);
-                }
-            }
-            if (bulk.numberOfActions() > 0) {
-                executeBulk(bulk);
-            }
-            return null;
-        });
-    }
-
     public ResealRequestDoc getResealRequest(String indexUuid, int shardId, String allocationId, long windowBucketId) {
         return withSystemIndexRetry(() -> {
             String id = ResealRequestDoc.docId(indexUuid, shardId, allocationId, windowBucketId);
@@ -639,6 +521,14 @@ public final class IndexDigestIndexDao {
 
     public void upsertResealRequest(ResealRequestDoc doc) {
         upsertResealRequests(List.of(doc));
+    }
+
+    /** Do not clear a newer invalidation, or recreate a missing store to mark a repair complete. */
+    public void completeReseal(ResealRequestDoc request, long nowMillis) {
+        if (request.seqNo < 0) throw new IllegalArgumentException("A repair requires a persisted version token");
+        pluginClient.runAs(() -> pluginClient.client().index(new IndexRequest(IndexDigestSystemIndex.INDEX_NAME)
+                .id(request.id).source(request.done(nowMillis).toSource())
+                .setIfSeqNo(request.seqNo).setIfPrimaryTerm(request.primaryTerm)).actionGet());
     }
 
     /**
@@ -672,12 +562,13 @@ public final class IndexDigestIndexDao {
 
             org.opensearch.search.builder.SearchSourceBuilder source =
                     new org.opensearch.search.builder.SearchSourceBuilder()
-                            .size(100)
+                            .size(100).seqNoAndPrimaryTerm(true)
                             .query(q)
                             .sort("bucket_id");
 
             org.opensearch.action.search.SearchRequest req =
                     new org.opensearch.action.search.SearchRequest(IndexDigestSystemIndex.INDEX_NAME)
+                            .preference("_primary").allowPartialSearchResults(false)
                             .source(source);
 
             org.opensearch.action.search.SearchResponse res =
@@ -685,152 +576,33 @@ public final class IndexDigestIndexDao {
 
             List<ResealRequestDoc> out = new java.util.ArrayList<>();
             for (org.opensearch.search.SearchHit hit : res.getHits().getHits()) {
-                out.add(ResealRequestDoc.fromSource(hit.getId(), hit.getSourceAsMap()));
+                out.add(ResealRequestDoc.fromSource(hit.getId(), hit.getSourceAsMap())
+                        .withVersion(hit.getSeqNo(), hit.getPrimaryTerm()));
             }
             return out;
         });
     }
 
     public List<BucketDoc> searchBucketDocsForSubtree(
-            String indexUuid,
-            int shardId,
-            String allocationId,
-            int minLevel,
-            int rootLevel,
-            long startLeafBucket,
-            long endLeafBucket
+            String indexUuid, int shardId, String allocationId, int minLevel, int rootLevel,
+            long startLeafBucket, long endLeafBucket
     ) {
-        if (endLeafBucket < startLeafBucket) {
+        if (endLeafBucket < startLeafBucket) return List.of();
+        ShardCopyKey key = new ShardCopyKey(indexUuid, shardId, allocationId);
+        ProgressDoc progress = getProgress(key);
+        // Inspection has no tree to return before the first sealed window. Published history must still validate.
+        if (progress == null || progress.lastSealedLeafBucketId < 0L) {
             return List.of();
         }
-
-        return withSystemIndexRetry(() -> {
-            final int pageSize = 1000;
-            Object[] searchAfter = null;
-            List<BucketDoc> out = new java.util.ArrayList<>();
-
-            while (true) {
-                org.opensearch.index.query.BoolQueryBuilder q =
-                        org.opensearch.index.query.QueryBuilders.boolQuery()
-                                .filter(org.opensearch.index.query.QueryBuilders.termQuery("type", BucketDoc.TYPE))
-                                .filter(org.opensearch.index.query.QueryBuilders.termQuery("index_uuid", indexUuid))
-                                .filter(org.opensearch.index.query.QueryBuilders.termQuery("shard_id", shardId))
-                                .filter(org.opensearch.index.query.QueryBuilders.termQuery("allocation_id", allocationId))
-                                .filter(org.opensearch.index.query.QueryBuilders.rangeQuery("level").gte(minLevel).lte(rootLevel))
-                                .filter(org.opensearch.index.query.QueryBuilders.rangeQuery("bucket_id").gte(startLeafBucket).lte(endLeafBucket));
-
-                org.opensearch.search.builder.SearchSourceBuilder source =
-                        new org.opensearch.search.builder.SearchSourceBuilder()
-                                .size(pageSize)
-                                .query(q)
-                                .sort("level")
-                                .sort("bucket_id");
-
-                if (searchAfter != null) {
-                    source.searchAfter(searchAfter);
-                }
-
-                org.opensearch.action.search.SearchRequest req =
-                        new org.opensearch.action.search.SearchRequest(IndexDigestSystemIndex.INDEX_NAME)
-                                .source(source);
-
-                org.opensearch.action.search.SearchResponse res =
-                        pluginClient.client().search(req).actionGet();
-
-                org.opensearch.search.SearchHit[] hits = res.getHits().getHits();
-                if (hits.length == 0) {
-                    break;
-                }
-
-                for (org.opensearch.search.SearchHit hit : hits) {
-                    out.add(BucketDoc.fromSource(hit.getId(), hit.getSourceAsMap()));
-                    if (out.size() > MAX_TREE_BUCKET_DOCS) {
-                        throw new IllegalStateException(
-                                "index-digest tree response exceeds [" + MAX_TREE_BUCKET_DOCS
-                                        + "] bucket docs; request a smaller depth or narrower root"
-                        );
-                    }
-                }
-
-                if (hits.length < pageSize) {
-                    break;
-                }
-
-                searchAfter = hits[hits.length - 1].getSortValues();
+        refreshSystemIndex();
+        PublishedTreeSnapshot snapshot = readPublishedTree(key, progress);
+        List<BucketDoc> result = new java.util.ArrayList<>();
+        for (int level = minLevel; level <= rootLevel; level++) {
+            result.addAll(snapshot.read(level, startLeafBucket, endLeafBucket));
+            if (result.size() > MAX_TREE_BUCKET_DOCS) {
+                throw new IncompleteDigestException("tree_read_limit");
             }
-
-            return out;
-        });
-    }
-
-    public List<BucketDoc> searchBucketDocsAtLevel(
-            String indexUuid,
-            int shardId,
-            String allocationId,
-            int level,
-            long startBucket,
-            long endBucket
-    ) {
-        if (endBucket < startBucket) {
-            return List.of();
         }
-
-        return withSystemIndexRetry(() -> {
-            final int pageSize = 1000;
-            Object[] searchAfter = null;
-            List<BucketDoc> out = new java.util.ArrayList<>();
-
-            while (true) {
-                org.opensearch.index.query.BoolQueryBuilder q =
-                        org.opensearch.index.query.QueryBuilders.boolQuery()
-                                .filter(org.opensearch.index.query.QueryBuilders.termQuery("type", BucketDoc.TYPE))
-                                .filter(org.opensearch.index.query.QueryBuilders.termQuery("index_uuid", indexUuid))
-                                .filter(org.opensearch.index.query.QueryBuilders.termQuery("shard_id", shardId))
-                                .filter(org.opensearch.index.query.QueryBuilders.termQuery("allocation_id", allocationId))
-                                .filter(org.opensearch.index.query.QueryBuilders.termQuery("level", level))
-                                .filter(org.opensearch.index.query.QueryBuilders.rangeQuery("bucket_id").gte(startBucket).lte(endBucket));
-
-                org.opensearch.search.builder.SearchSourceBuilder source =
-                        new org.opensearch.search.builder.SearchSourceBuilder()
-                                .size(pageSize)
-                                .query(q)
-                                .sort("bucket_id");
-
-                if (searchAfter != null) {
-                    source.searchAfter(searchAfter);
-                }
-
-                org.opensearch.action.search.SearchRequest req =
-                        new org.opensearch.action.search.SearchRequest(IndexDigestSystemIndex.INDEX_NAME)
-                                .source(source);
-
-                org.opensearch.action.search.SearchResponse res =
-                        pluginClient.client().search(req).actionGet();
-
-                org.opensearch.search.SearchHit[] hits = res.getHits().getHits();
-                if (hits.length == 0) {
-                    break;
-                }
-
-                for (org.opensearch.search.SearchHit hit : hits) {
-                    out.add(BucketDoc.fromSource(hit.getId(), hit.getSourceAsMap()));
-                    if (out.size() > MAX_BUCKET_DOCS_PER_LEVEL_RANGE) {
-                        throw new IllegalStateException(
-                                "index-digest exact-level response exceeds [" + MAX_BUCKET_DOCS_PER_LEVEL_RANGE
-                                        + "] bucket docs; request a higher root_level or narrower range"
-                        );
-                    }
-                }
-
-                if (hits.length < pageSize) {
-                    break;
-                }
-
-                searchAfter = hits[hits.length - 1].getSortValues();
-            }
-
-            return out;
-        });
+        return result;
     }
-
 }

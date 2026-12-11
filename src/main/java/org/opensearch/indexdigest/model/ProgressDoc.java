@@ -16,6 +16,22 @@ import java.util.Map;
  * - lastProcessedSeqNo: how far the delete-tombstone history has been harvested
  */
 public final class ProgressDoc {
+    /** Store incarnation, reset epoch, coverage start, and the last acknowledged CAS token. */
+    public record StorageState(String storeUuid, String generation, long firstWindow, long seqNo, long primaryTerm) {
+        public static StorageState uninitialized() {
+            return new StorageState(null, null, -1L, -2L, 0L);
+        }
+
+        public StorageState withToken(long sequenceNumber, long term) {
+            return new StorageState(storeUuid, generation, firstWindow, sequenceNumber, term);
+        }
+
+        public StorageState startingAt(long window) {
+            return new StorageState(storeUuid, generation, firstWindow < 0 ? window : Math.min(firstWindow, window), seqNo, primaryTerm);
+        }
+    }
+
+    public final StorageState storage;
     public static final String TYPE = "progress";
 
     public final String id;
@@ -74,6 +90,17 @@ public final class ProgressDoc {
             int formatVersion,
             long lastHarvestMaxExternalVersion
     ) {
+        this(id, indexUuid, shardId, allocationId, nodeId, shardRole, scanMode, minLevel, maxLevel,
+                lastSeenEpochMillis, lastSealedLeafBucketId, lastProcessedSeqNo, formatVersion,
+                lastHarvestMaxExternalVersion, StorageState.uninitialized());
+    }
+
+    private ProgressDoc(
+            String id, String indexUuid, int shardId, String allocationId, String nodeId, String shardRole,
+            String scanMode, int minLevel, int maxLevel, long lastSeenEpochMillis, long lastSealedLeafBucketId,
+            long lastProcessedSeqNo, int formatVersion, long lastHarvestMaxExternalVersion, StorageState storage
+    ) {
+        this.storage = storage;
         this.id = id;
         this.indexUuid = indexUuid;
         this.shardId = shardId;
@@ -88,6 +115,12 @@ public final class ProgressDoc {
         this.lastProcessedSeqNo = lastProcessedSeqNo;
         this.formatVersion = formatVersion;
         this.lastHarvestMaxExternalVersion = lastHarvestMaxExternalVersion;
+    }
+
+    public ProgressDoc withStorage(StorageState state) {
+        return new ProgressDoc(id, indexUuid, shardId, allocationId, nodeId, shardRole, scanMode, minLevel, maxLevel,
+                lastSeenEpochMillis, lastSealedLeafBucketId, lastProcessedSeqNo, formatVersion,
+                lastHarvestMaxExternalVersion, state);
     }
 
     public ProgressDoc(
@@ -226,7 +259,7 @@ public final class ProgressDoc {
                 lastSealedLeafBucketId,
                 lastProcessedSeqNo,
                 formatVersion,
-                lastHarvestMaxExternalVersion
+                lastHarvestMaxExternalVersion, storage
         );
     }
 
@@ -245,7 +278,7 @@ public final class ProgressDoc {
                 lastSealedLeafBucketId,
                 lastProcessedSeqNo,
                 formatVersion,
-                lastHarvestMaxExternalVersion
+                lastHarvestMaxExternalVersion, storage
         );
     }
 
@@ -264,7 +297,7 @@ public final class ProgressDoc {
                 lastSealedLeafBucketId,
                 processedSeqNo,
                 formatVersion,
-                harvestMaxExternalVersion
+                harvestMaxExternalVersion, storage
         );
     }
 
@@ -283,7 +316,7 @@ public final class ProgressDoc {
                 sealedLeafBucketId,
                 lastProcessedSeqNo,
                 formatVersion,
-                lastHarvestMaxExternalVersion
+                lastHarvestMaxExternalVersion, storage
         );
     }
 
@@ -302,7 +335,7 @@ public final class ProgressDoc {
                 sealedLeafBucketId,
                 lastProcessedSeqNo,
                 formatVersion,
-                lastHarvestMaxExternalVersion
+                lastHarvestMaxExternalVersion, storage
         );
     }
 
@@ -330,6 +363,9 @@ public final class ProgressDoc {
         m.put("last_processed_seq_no", lastProcessedSeqNo);
         m.put("format_version", formatVersion);
         m.put("last_harvest_max_external_version", lastHarvestMaxExternalVersion);
+        m.put("store_uuid", storage.storeUuid());
+        m.put("tree_generation", storage.generation());
+        m.put("first_sealed_window", storage.firstWindow());
         return m;
     }
 
@@ -352,7 +388,10 @@ public final class ProgressDoc {
                         "last_harvest_max_external_version",
                         source.getOrDefault("last_harvest_frontier", -1L)
                 ))
-        );
+        ).withStorage(new StorageState(
+                asString(source.get("store_uuid")), asString(source.get("tree_generation")),
+                asLong(source.getOrDefault("first_sealed_window", -1L)), -2L, 0L
+        ));
     }
 
     private static String asString(Object o) {

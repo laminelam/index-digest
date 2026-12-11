@@ -10,6 +10,8 @@ import org.opensearch.action.admin.indices.mapping.get.GetMappingsResponse;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.get.GetResponse;
+import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.xcontent.XContentHelper;
@@ -18,6 +20,7 @@ import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.indexdigest.client.PluginClient;
 import org.opensearch.indexdigest.model.ShardCopyKey;
+import org.opensearch.indexdigest.model.ResealRequestDoc;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
@@ -120,6 +123,26 @@ public class IndexDigestIndexDaoTests extends OpenSearchTestCase {
     }
 
     @SuppressWarnings("unchecked")
+    public void testRepairCompletionCannotClearANewerInvalidation() {
+        Client client = mock(Client.class);
+        ActionFuture<IndexResponse> result = mock(ActionFuture.class);
+        when(client.index(any(IndexRequest.class))).thenReturn(result);
+        var conflict = new org.opensearch.index.engine.VersionConflictEngineException(
+                new org.opensearch.core.index.shard.ShardId(IndexDigestSystemIndex.INDEX_NAME, "store", 0),
+                "repair", "newer invalidation exists");
+        when(result.actionGet()).thenThrow(conflict);
+        IndexDigestIndexDao dao = new IndexDigestIndexDao(new PluginClient(client), mock(ThreadPool.class));
+        ResealRequestDoc repair = ResealRequestDoc.pending("source", 0, "allocation", 0, 10).withVersion(5, 2);
+        assertSame(conflict, expectThrows(org.opensearch.index.engine.VersionConflictEngineException.class,
+                () -> dao.completeReseal(repair, 20)));
+        var requests = org.mockito.ArgumentCaptor.forClass(IndexRequest.class);
+        verify(client).index(requests.capture());
+        assertEquals(5L, requests.getValue().ifSeqNo());
+        assertEquals(2L, requests.getValue().ifPrimaryTerm());
+        verify(client, never()).admin();
+    }
+
+    @SuppressWarnings("unchecked")
     public void testRetriesWhenSystemIndexDisappearsDuringInitialEnsure() {
         Client client = mock(Client.class);
         AdminClient adminClient = mock(AdminClient.class);
@@ -151,7 +174,6 @@ public class IndexDigestIndexDaoTests extends OpenSearchTestCase {
         IndexDigestIndexDao dao = new IndexDigestIndexDao(new PluginClient(client), mock(ThreadPool.class));
 
         assertNull(dao.getProgress(new ShardCopyKey("index-uuid", 0, "allocation-id")));
-        assertTrue(dao.consumeSystemIndexRecreated());
         verify(indicesClient, times(2)).exists(any());
         verify(indicesClient).getMappings(any());
         verify(indicesClient).create(any());
@@ -187,7 +209,6 @@ public class IndexDigestIndexDaoTests extends OpenSearchTestCase {
                 IndexNotFoundException.class,
                 () -> dao.getProgress(new ShardCopyKey("index-uuid", 0, "allocation-id"))
         );
-        assertFalse(dao.consumeSystemIndexRecreated());
         verify(indicesClient, times(2)).exists(any());
         verify(indicesClient, times(2)).getMappings(any());
         verify(indicesClient, never()).create(any());

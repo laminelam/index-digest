@@ -27,6 +27,8 @@ public final class ResealRequestDoc {
     public final String status;
     public final long requestedAtEpochMillis;
     public final long resealedAtEpochMillis;
+    public final long seqNo;
+    public final long primaryTerm;
 
     public ResealRequestDoc(
             String id,
@@ -38,6 +40,15 @@ public final class ResealRequestDoc {
             long requestedAtEpochMillis,
             long resealedAtEpochMillis
     ) {
+        this(id, indexUuid, shardId, allocationId, windowBucketId, status, requestedAtEpochMillis,
+                resealedAtEpochMillis, -2L, 0L);
+    }
+
+    private ResealRequestDoc(String id, String indexUuid, int shardId, String allocationId, long windowBucketId,
+                            String status, long requestedAtEpochMillis, long resealedAtEpochMillis,
+                            long seqNo, long primaryTerm) {
+        this.seqNo = seqNo;
+        this.primaryTerm = primaryTerm;
         this.id = id;
         this.indexUuid = indexUuid;
         this.shardId = shardId;
@@ -46,6 +57,11 @@ public final class ResealRequestDoc {
         this.status = status;
         this.requestedAtEpochMillis = requestedAtEpochMillis;
         this.resealedAtEpochMillis = resealedAtEpochMillis;
+    }
+
+    public ResealRequestDoc withVersion(long sequenceNumber, long term) {
+        return new ResealRequestDoc(id, indexUuid, shardId, allocationId, windowBucketId, status,
+                requestedAtEpochMillis, resealedAtEpochMillis, sequenceNumber, term);
     }
 
     public static String docId(String indexUuid, int shardId, String allocationId, long windowBucketId) {
